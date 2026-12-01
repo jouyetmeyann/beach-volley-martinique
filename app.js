@@ -56,7 +56,97 @@ const pairLabel = (db, b) => {
   if (b.short) return b.short;
   return `${personName(db.players[b.a])} / ${personName(db.players[b.b])}`;
 };
+
 const catCode = (label) => (label === "Masculin" ? "M" : label === "Mixte" ? null : "F");
+
+// Recherche insensible aux accents et à la casse (Véronique se trouve avec « vero »).
+const fold = (s) => String(s || "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+const textMatches = (q, ...parts) => {
+  const f = fold(q);
+  if (!f) return true;
+  return parts.some((p) => fold(p).includes(f));
+};
+const playerSearch = (p) => [p?.nom, p?.prenom, personName(p)].filter(Boolean).join(" ");
+const pairSearch = (db, b) => [pairLabel(db, b), playerSearch(db.players[b?.a]), playerSearch(db.players[b?.b])].join(" ");
+
+function comboHTML({ name = "", id = "", value = "", placeholder = "Rechercher…", options = [], blank = "", dataCh = "", attrs = "", cls = "grow" }) {
+  const selected = options.find((o) => o.value === value);
+  const shown = selected ? selected.label : "";
+  const items = (blank ? [{ value: "", label: blank, search: "" }] : []).concat(options).map((o) =>
+    `<li role="option" data-value="${esc(o.value)}" data-label="${esc(o.label)}" data-search="${esc(o.search || o.label)}" ${o.value === value ? "aria-selected=\"true\"" : ""} ${o.disabled ? "aria-disabled=\"true\"" : ""}>${esc(o.label)}</li>`
+  ).join("");
+  const hidden = `<input type="hidden" ${name ? `name="${esc(name)}"` : ""} ${id ? `id="${esc(id)}"` : ""} value="${esc(value)}" ${dataCh ? `data-ch="${esc(dataCh)}"` : ""} ${attrs}>`;
+  return `<div class="combo ${cls}"><div class="combo-wrap">${hidden}<input type="text" class="combo-q" role="combobox" aria-expanded="false" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="${esc(placeholder)}" value="${esc(shown)}" aria-label="${esc(placeholder)}"></div><ul class="combo-list" role="listbox" hidden>${items}</ul></div>`;
+}
+function comboFilter(combo, q) {
+  const list = combo.querySelector(".combo-list");
+  let n = 0, first = null;
+  list.querySelectorAll("[role=option]").forEach((li) => {
+    const ok = textMatches(q, li.dataset.search, li.dataset.label);
+    const blocked = li.getAttribute("aria-disabled") === "true";
+    li.hidden = !ok;
+    li.classList.remove("on");
+    if (ok && !blocked) { n++; if (!first) first = li; }
+  });
+  if (first) first.classList.add("on");
+  let empty = list.querySelector(".combo-empty");
+  if (!empty) {
+    empty = document.createElement("li");
+    empty.className = "combo-empty";
+    empty.textContent = "Aucun résultat";
+    empty.setAttribute("role", "presentation");
+    list.appendChild(empty);
+  }
+  empty.hidden = n > 0;
+}
+function comboClose(combo, restore) {
+  if (!combo) return;
+  const q = combo.querySelector(".combo-q");
+  const hidden = combo.querySelector("input[type=hidden]");
+  const list = combo.querySelector(".combo-list");
+  combo.classList.remove("open");
+  if (list) list.hidden = true;
+  if (q) q.setAttribute("aria-expanded", "false");
+  if (restore && q && hidden) {
+    const sel = [...(list?.querySelectorAll("[role=option]") || [])].find((li) => li.dataset.value === hidden.value);
+    q.value = sel ? sel.dataset.label : "";
+  }
+}
+function comboOpen(combo, keepQuery) {
+  const q = combo.querySelector(".combo-q");
+  const list = combo.querySelector(".combo-list");
+  document.querySelectorAll(".combo.open").forEach((c) => { if (c !== combo) comboClose(c, true); });
+  combo.classList.add("open");
+  list.hidden = false;
+  q.setAttribute("aria-expanded", "true");
+  comboFilter(combo, keepQuery ? q.value : "");
+  if (!keepQuery) { q.value = ""; comboFilter(combo, ""); }
+}
+function comboPick(combo, li) {
+  if (!li || li.getAttribute("aria-disabled") === "true" || li.classList.contains("combo-empty") || li.hidden) return;
+  const hidden = combo.querySelector("input[type=hidden]");
+  const q = combo.querySelector(".combo-q");
+  hidden.value = li.dataset.value;
+  q.value = li.dataset.label || "";
+  comboClose(combo, false);
+  if (hidden.dataset.ch) hidden.dispatchEvent(new Event("change", { bubbles: true }));
+}
+function comboMove(combo, dir) {
+  const vis = [...combo.querySelectorAll("[role=option]")].filter((li) => !li.hidden && li.getAttribute("aria-disabled") !== "true");
+  if (!vis.length) return;
+  const i = vis.findIndex((li) => li.classList.contains("on"));
+  vis.forEach((li) => li.classList.remove("on"));
+  const next = vis[Math.max(0, Math.min(vis.length - 1, (i < 0 ? (dir > 0 ? 0 : vis.length - 1) : i + dir)))];
+  next.classList.add("on");
+  next.scrollIntoView({ block: "nearest" });
+}
+function filterAnnuaire(q) {
+  ui.annuaireQ = q;
+  document.querySelectorAll("[data-annuaire-item]").forEach((li) => {
+    li.hidden = !textMatches(q, li.dataset.search, li.textContent);
+  });
+}
+
 
 let doc = null;          // tournoi ouvert
 let readOnly = false;    // vue publique
@@ -165,20 +255,22 @@ function renderHome() {
 
 function renderJoueurs() {
   const db = annuaire.load();
+  const q = ui.annuaireQ || "";
   const list = (cat) => Object.values(db.players).filter((p) => p.category === cat)
     .sort((a, b) => (a.nom || "ÿ").localeCompare(b.nom || "ÿ", "fr") || (a.prenom || "").localeCompare(b.prenom || "", "fr"));
   const pairs = (cat) => Object.values(db.pairs).filter((p) => p.category === cat)
     .sort((a, b) => pairLabel(db, a).localeCompare(pairLabel(db, b), "fr"));
-  const rowP = (p) => `<li>${p.flag ? `<span class="flag" title="${esc(p.flag)}">!</span>` : ""}<span class="grow"><b>${esc(personName(p))}</b>${p.flag ? `<br><span class="warn small">${esc(p.flag)}</span>` : ""}</span>
+  const rowP = (p) => `<li data-annuaire-item data-search="${esc(playerSearch(p))}" ${q && !textMatches(q, playerSearch(p)) ? "hidden" : ""}>${p.flag ? `<span class="flag" title="${esc(p.flag)}">!</span>` : ""}<span class="grow"><b>${esc(personName(p))}</b>${p.flag ? `<br><span class="warn small">${esc(p.flag)}</span>` : ""}</span>
     ${ui.armed === "delplayer:" + p.id ? `<button class="icon armed" data-act="player-del" data-id="${p.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delplayer:${p.id}" aria-label="Supprimer">✕</button>`}</li>`;
-  const rowB = (b) => `<li>${b.flag ? `<span class="flag" title="${esc(b.flag)}">!</span>` : ""}<span class="grow"><b>${esc(pairLabel(db, b))}</b><br><span class="muted small">${esc(personName(db.players[b.a]))} · ${esc(personName(db.players[b.b]))}${b.flag ? `<br><span class="warn">${esc(b.flag)}</span>` : ""}</span></span>
+  const rowB = (b) => `<li data-annuaire-item data-search="${esc(pairSearch(db, b))}" ${q && !textMatches(q, pairSearch(db, b)) ? "hidden" : ""}>${b.flag ? `<span class="flag" title="${esc(b.flag)}">!</span>` : ""}<span class="grow"><b>${esc(pairLabel(db, b))}</b><br><span class="muted small">${esc(personName(db.players[b.a]))} · ${esc(personName(db.players[b.b]))}${b.flag ? `<br><span class="warn">${esc(b.flag)}</span>` : ""}</span></span>
     ${ui.armed === "delpair:" + b.id ? `<button class="icon armed" data-act="pair-del" data-id="${b.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delpair:${b.id}" aria-label="Supprimer">✕</button>`}</li>`;
-  const opts = (cat) => list(cat).map((p) => `<option value="${p.id}">${esc(personName(p))}</option>`).join("");
+  const pOpts = (cat) => list(cat).map((p) => ({ value: p.id, label: personName(p), search: playerSearch(p) }));
   const block = (cat, title) => `<div class="card"><h2>${title}</h2>
     <h3>Binômes (${pairs(cat).length})</h3>
     <ul class="list">${pairs(cat).map(rowB).join("") || `<li class="muted">Aucun binôme.</li>`}</ul>
-    <form data-form="addpair" data-cat="${cat}" class="row mt"><select name="a" required><option value="" disabled selected>Joueur·euse A</option>${opts(cat)}</select>
-      <select name="b" required><option value="" disabled selected>Joueur·euse B</option>${opts(cat)}</select>
+    <form data-form="addpair" data-cat="${cat}" class="row mt combo-row">
+      ${comboHTML({ name: "a", placeholder: "Joueur·euse A", options: pOpts(cat) })}
+      ${comboHTML({ name: "b", placeholder: "Joueur·euse B", options: pOpts(cat) })}
       <input name="short" placeholder="Nom de l'équipe" style="max-width:12rem"><button class="b sm">Enregistrer le binôme</button></form>
     <h3>Joueuses et joueurs (${list(cat).length})</h3>
     <ul class="list">${list(cat).map(rowP).join("") || `<li class="muted">Personne pour l'instant.</li>`}</ul>
@@ -188,6 +280,8 @@ function renderJoueurs() {
   <header class="top"><div class="wrap"><div class="top-row"><a class="back" href="#/" title="Accueil">‹</a><h1>Annuaire LMVB</h1></div></div></header>
   <main class="wrap">
     <p class="banner">Liste officielle du 22 novembre 2026. Elle n'est chargée que si l'annuaire de cet appareil est vide : tes modifications ne sont jamais écrasées automatiquement.</p>
+    <div class="card"><label class="f" for="annuaire-q">Rechercher un nom ou un prénom</label>
+      <input type="search" id="annuaire-q" placeholder="Ex. vero, hardy, garcy" value="${esc(q)}" autocomplete="off" spellcheck="false"></div>
     <div class="cols">${block("F", "Féminin")}${block("M", "Masculin")}</div>
   </main>`;
 }
@@ -244,7 +338,7 @@ function tabTeams() {
     </li>`).join("")}</ol>
     ${(() => { const db = annuaire.load(); const code = catCode(m.category); const used = new Set(teams.map((x) => x.pairId).filter(Boolean));
       const avail = Object.values(db.pairs).filter((b) => (!code || b.category === code) && !used.has(b.id));
-      return avail.length ? `<div class="row mt"><select class="grow" data-ch="add-pair"><option value="">Ajouter un binôme enregistré…</option>${avail.map((b) => `<option value="${b.id}">${esc(pairLabel(db, b))}</option>`).join("")}</select></div>` : `<p class="muted small">${code ? "Tous les binômes de cette catégorie sont déjà dans le tournoi, ou l'annuaire est vide." : ""}</p>`; })()}
+      return avail.length ? `<div class="row mt">${comboHTML({ dataCh: "add-pair", placeholder: "Ajouter un binôme enregistré…", options: avail.map((b) => ({ value: b.id, label: pairLabel(db, b), search: pairSearch(db, b) })) })}</div>` : `<p class="muted small">${code ? "Tous les binômes de cette catégorie sont déjà dans le tournoi, ou l'annuaire est vide." : ""}</p>`; })()}
     <form data-form="addteam" class="row mt"><input class="grow" name="name" placeholder="Nom / Nom" required><button class="b">Ajouter</button></form>
     <details class="mt"><summary>Coller une liste d'équipes</summary>
       <form data-form="bulk"><textarea name="list" placeholder="Une équipe par ligne, dans l'ordre du classement"></textarea><button class="b mt">Ajouter la liste</button></form>
@@ -298,7 +392,7 @@ function poolCard(p, unassigned) {
       <button class="icon" data-act="pt-up" data-id="${t.id}" ${i === 0 ? "disabled" : ""} aria-label="Monter">↑</button>
       <button class="icon" data-act="pt-remove" data-id="${t.id}" aria-label="Retirer de la poule">✕</button>`}</li>`).join("")}</ul>
     ${sizeWarn ? `<p class="warn">Une poule doit avoir entre 3 et 5 équipes (ici ${teams.length}).</p>` : ""}
-    ${!readOnly && teams.length < 5 && unassigned.length ? `<div class="row"><select class="grow" data-ch="pt-add" data-id="${p.id}"><option value="">+ Ajouter une équipe à la poule…</option>${unassigned.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select></div>` : ""}
+    ${!readOnly && teams.length < 5 && unassigned.length ? `<div class="row">${comboHTML({ dataCh: "pt-add", attrs: `data-id="${p.id}"`, placeholder: "Ajouter une équipe à la poule…", options: unassigned.map((t) => ({ value: t.id, label: t.name, search: t.name })) })}</div>` : ""}
     <h3>Matchs</h3>
     ${matches.map((m, i) => {
       const sc = C.scoreOf(m.s, m.forfeit, doc.meta.sets);
@@ -313,7 +407,7 @@ function poolCard(p, unassigned) {
           <span class="tn r ${wb ? "w" : ""}">${esc(C.shortName(doc, m.b))} <b>${L(m.b)}</b></span></div>
       </div>`;
     }).join("")}
-    ${readOnly ? "" : `<div class="row mt"><select data-id="${p.id}" class="grow" id="nm-a-${p.id}">${teams.map((t, i) => `<option value="${t.id}">${C.LETTERS[i]} ${esc(C.shortName(doc, t.id))}</option>`).join("")}</select><span>contre</span><select class="grow" id="nm-b-${p.id}">${teams.map((t, i) => `<option value="${t.id}" ${i === 1 ? "selected" : ""}>${C.LETTERS[i]} ${esc(C.shortName(doc, t.id))}</option>`).join("")}</select><button class="b sm sec" data-act="pm-add" data-id="${p.id}">+ Match</button></div>
+    ${readOnly ? "" : `<div class="row mt">${comboHTML({ id: "nm-a-" + p.id, value: teams[0] ? teams[0].id : "", placeholder: "Équipe A", options: teams.map((t, i) => ({ value: t.id, label: C.LETTERS[i] + " " + C.shortName(doc, t.id), search: t.name + " " + C.shortName(doc, t.id) })) })}<span>contre</span>${comboHTML({ id: "nm-b-" + p.id, value: teams[1] ? teams[1].id : "", placeholder: "Équipe B", options: teams.map((t, i) => ({ value: t.id, label: C.LETTERS[i] + " " + C.shortName(doc, t.id), search: t.name + " " + C.shortName(doc, t.id) })) })}<button class="b sm sec" data-act="pm-add" data-id="${p.id}">+ Match</button></div>
       <div class="row mt">${armBtn("regen:" + p.id, "Recréer tous les matchs", "Effacer les scores et recréer ?", "sec")} ${armBtn("delpool:" + p.id, "Supprimer la poule", "Confirmer la suppression")}</div>`}
     <h3>Classement</h3>${rankTable(rank, { q: 2 })}
   </section>`;
@@ -431,7 +525,7 @@ function tabBracket() {
     <div class="row">${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedpools", "Remplir depuis les poules", "Les résultats du tableau seront à ressaisir. Confirmer ?")}
       ${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedorder", "Remplir depuis l'ordre des équipes", "Confirmer ?")}</div>
     ${teams.length > 16 ? `<p class="warn">${teams.length} équipes : le tableau a 16 places, seules les 16 premières têtes de série y entrent.</p>` : ""}
-    <div class="seedgrid">${Array.from({ length: 16 }, (_, i) => `<label for="seed${i}"><b>TS${i + 1}</b></label><select id="seed${i}" data-ch="seed" data-i="${i}"><option value="">— exempt —</option>${teams.map((t) => `<option value="${t.id}" ${seeds[i] === t.id ? "selected" : ""} ${used.has(t.id) && seeds[i] !== t.id ? "disabled" : ""}>${esc(t.name)}</option>`).join("")}</select>`).join("")}</div>
+    <div class="seedgrid">${Array.from({ length: 16 }, (_, i) => `<label><b>TS${i + 1}</b></label>${comboHTML({ dataCh: "seed", attrs: `data-i="${i}"`, value: seeds[i] || "", blank: "— exempt —", placeholder: "Rechercher une équipe…", options: teams.map((t) => ({ value: t.id, label: t.name, search: t.name, disabled: used.has(t.id) && seeds[i] !== t.id })) })}`).join("")}</div>
   </details></div>`;
   return `${seedEditor}
   <div class="card"><div class="row"><h2 class="grow">Tableau double élimination</h2>
@@ -752,6 +846,37 @@ document.addEventListener("change", (e) => {
   if (ch === "pm-time") return commit((d) => { d.matches[id].time = el.value.trim(); }, { silent: true });
   if (ch === "pm-ff") return commit((d) => { d.matches[id].forfeit = el.value || null; });
   if (ch === "seed") return commit((d) => { d.bracket.seeds = Array.from({ length: 16 }, (_, i) => (d.bracket.seeds || [])[i] || null); d.bracket.seeds[+el.dataset.i] = el.value || null; });
+});
+
+document.addEventListener("focusin", (e) => {
+  const q = e.target.closest?.(".combo-q");
+  if (q) comboOpen(q.closest(".combo"), false);
+});
+document.addEventListener("input", (e) => {
+  if (e.target.id === "annuaire-q") { filterAnnuaire(e.target.value); return; }
+  const q = e.target.closest?.(".combo-q");
+  if (!q) return;
+  const combo = q.closest(".combo");
+  if (!combo.classList.contains("open")) comboOpen(combo, true);
+  else comboFilter(combo, q.value);
+});
+document.addEventListener("keydown", (e) => {
+  const q = e.target.closest?.(".combo-q");
+  if (!q) return;
+  const combo = q.closest(".combo");
+  if (e.key === "ArrowDown") { e.preventDefault(); if (!combo.classList.contains("open")) comboOpen(combo, true); else comboMove(combo, 1); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); if (!combo.classList.contains("open")) comboOpen(combo, true); else comboMove(combo, -1); }
+  else if (e.key === "Enter") {
+    const on = combo.querySelector("[role=option].on:not([hidden])");
+    if (combo.classList.contains("open") && on) { e.preventDefault(); comboPick(combo, on); }
+  } else if (e.key === "Escape") { e.preventDefault(); comboClose(combo, true); }
+  else if (e.key === "Tab") comboClose(combo, true);
+});
+document.addEventListener("pointerdown", (e) => {
+  const li = e.target.closest?.(".combo-list [role=option]");
+  if (li) { e.preventDefault(); comboPick(li.closest(".combo"), li); return; }
+  const combo = e.target.closest?.(".combo");
+  document.querySelectorAll(".combo.open").forEach((c) => { if (c !== combo) comboClose(c, true); });
 });
 
 route();
