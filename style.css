@@ -172,3 +172,5 @@ table.ps td.score{font-weight:800;font-size:11pt;min-width:16mm}
   .page.portrait{height:297mm;min-height:0;overflow:hidden}
   *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 }
+
+.flag{display:inline-flex;align-items:center;justify-content:center;width:1.3rem;height:1.3rem;border-radius:50%;background:#f6d98b;color:#6a3b00;font-weight:800;font-size:.75rem;flex:none}

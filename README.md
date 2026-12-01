@@ -9,6 +9,7 @@ Outil LMVB de gestion de tournois de beach-volley (Martinique) : https://beach-v
 - Classement final (V, D, points marqués/encaissés, diff, ratio, sets) et statistiques.
 - Documents imprimables / PDF : feuilles de résultats par poule, tableau, classement final.
 - Lien public en lecture seule (résultats compressés dans l'adresse, sans serveur).
-- Sauvegarde automatique dans le navigateur, export / import d'un fichier.
+- Annuaire des 54 joueuses et joueurs et de leurs 27 binômes (liste du 22 novembre 2026), chargé seulement si l'annuaire de l'appareil est vide.
+- Sauvegarde automatique dans le navigateur, export / import d'un fichier. Bouton « Nouveau tournoi / Tout effacer » pour repartir de zéro.
 
 Site statique sans serveur : `index.html`, `app.js`, `core.mjs`, `style.css`. Les données restent dans le navigateur.

@@ -1,9 +1,11 @@
 import * as C from "./core.mjs";
+import { seedDatabase } from "./joueurs-seed.mjs";
 
 const $app = document.getElementById("app");
 const $sheet = document.getElementById("sheet");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const IDX = "lmbv:index", KEY = (id) => `lmbv:t:${id}`;
+const VER = "v5";
+const IDX = `lmbv:${VER}:index`, KEY = (id) => `lmbv:${VER}:t:${id}`, PDB = `lmbv:${VER}:players`;
 
 // ---------------- Stockage local (sauvegarde automatique) ----------------
 const store = {
@@ -17,7 +19,44 @@ const store = {
     localStorage.setItem(IDX, JSON.stringify(idx));
   },
   remove(id) { localStorage.removeItem(KEY(id)); localStorage.setItem(IDX, JSON.stringify(store.index().filter((x) => x.id !== id))); },
+  clearAll() {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith("lmbv:") || k === "bv-martinique")) keys.push(k);
+    }
+    keys.forEach((k) => localStorage.removeItem(k));
+  },
 };
+
+// Annuaire : chargé depuis le stockage. La liste officielle n'est injectée
+// que si aucune base n'existe encore, pour ne jamais écraser une modification.
+const annuaire = {
+  load() {
+    try {
+      const raw = localStorage.getItem(PDB);
+      if (raw !== null) {
+        const db = JSON.parse(raw);
+        if (db && typeof db.players === "object") return db;
+      }
+    } catch {}
+    const db = seedDatabase();
+    localStorage.setItem(PDB, JSON.stringify(db));
+    return db;
+  },
+  save(db) { localStorage.setItem(PDB, JSON.stringify(db)); },
+};
+const personName = (p) => {
+  if (!p) return "—";
+  const n = [p.prenom, p.nom].filter(Boolean).join(" ").trim();
+  return n || "à confirmer";
+};
+const pairLabel = (db, b) => {
+  if (!b) return "—";
+  if (b.short) return b.short;
+  return `${personName(db.players[b.a])} / ${personName(db.players[b.b])}`;
+};
+const catCode = (label) => (label === "Masculin" ? "M" : label === "Mixte" ? null : "F");
 
 let doc = null;          // tournoi ouvert
 let readOnly = false;    // vue publique
@@ -59,11 +98,13 @@ async function route() {
   if (kind === "t" && a) {
     const d = store.load(a);
     if (!d) { location.hash = "#/"; return; }
-    doc = d; readOnly = false; ui.tab = b || ui.tab || "equipes";
+    doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = b || ui.tab || "equipes";
   } else if (kind === "r" && a) {
-    try { doc = await decodeDoc(a); readOnly = true; ui.tab = ["poules", "tableau", "classement", "documents"].includes(b) ? b : "classement"; }
+    try { doc = await decodeDoc(a); readOnly = true; ui.page = "public"; ui.tab = ["poules", "tableau", "classement", "documents"].includes(b) ? b : "classement"; }
     catch { doc = null; readOnly = true; $app.innerHTML = `<main><div class="card"><h2>Lien invalide</h2><p>Ce lien de résultats est incomplet. Demande un nouveau lien à l'organisation.</p></div></main>`; return; }
-  } else { doc = null; readOnly = false; }
+  } else if (kind === "joueurs") {
+    doc = null; readOnly = false; ui.page = "joueurs";
+  } else { doc = null; readOnly = false; ui.page = "home"; }
   render();
 }
 window.addEventListener("hashchange", route);
@@ -73,6 +114,7 @@ function render() {
   const keep = [...document.querySelectorAll("[data-keep-scroll]")].map((el) => [el.dataset.keepScroll, el.scrollLeft, el.scrollTop]);
   const ae = document.activeElement, fsel = ae && ae.dataset && ae.dataset.ch ? `[data-ch="${ae.dataset.ch}"]` + ["id", "i", "side", "k"].filter((k) => ae.dataset[k] != null).map((k) => `[data-${k}="${ae.dataset[k]}"]`).join("") : null;
   if (ui.print) $app.innerHTML = renderPrint();
+  else if (ui.page === "joueurs") $app.innerHTML = renderJoueurs();
   else if (!doc) $app.innerHTML = renderHome();
   else $app.innerHTML = renderTournament();
   if (fsel) { const f = document.querySelector(fsel); if (f) f.focus({ preventScroll: true }); }
@@ -88,29 +130,65 @@ const fmtDate = (s) => { if (!s) return ""; const d = new Date(s + "T12:00:00");
 
 function renderHome() {
   const list = store.index().sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  const db = annuaire.load();
+  const nPlay = Object.keys(db.players || {}).length, nPairs = Object.keys(db.pairs || {}).length;
   return `
   <header class="top"><div class="top-row wrap"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMVB · Tournois de beach-volley</h1></div></header>
   <main class="wrap">
     <div class="home-grid">
       <div class="card"><h2>Mes tournois</h2>
         ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/equipes"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))} · ${t.teams || 0} équipes</span></span><span class="chev">›</span></a>`).join("")}</div>`
-          : `<p class="muted">Aucun tournoi pour l'instant. Crée le premier à droite (ou en dessous sur téléphone).</p>`}
-        <p class="muted small">Chaque catégorie (féminin, masculin) est un tournoi à part : crée-en un par catégorie. Les données restent sur cet appareil et sont enregistrées automatiquement.</p>
+          : `<p class="muted">Aucun tournoi pour l'instant. Les champs ci-contre sont vides : remplis-les pour en créer un.</p>`}
+        <p class="muted small">Chaque catégorie (féminin, masculin) est un tournoi à part. Les données restent sur cet appareil et sont enregistrées automatiquement.</p>
+        <div class="row mt">${armBtn("wipeall", "Nouveau tournoi / Tout effacer", "Tout effacer sur cet appareil ?")}</div>
+        <p class="muted small">Efface tous les tournois et scores de cet appareil. L'annuaire officiel des joueuses, joueurs et binômes du 22 novembre sera rechargé (les modifications faites à l'annuaire seront aussi perdues).</p>
       </div>
       <div class="card"><h2>Nouveau tournoi</h2>
         <form data-form="create">
-          <label class="f">Nom du tournoi</label><input name="name" required placeholder="Ex. 3e étape — Plage du Coin">
-          <div class="two"><div><label class="f">Catégorie</label><select name="category">${C.CATEGORIES.map((c) => `<option>${c}</option>`).join("")}</select></div>
-          <div><label class="f">Date</label><input name="date" type="date"></div></div>
-          <label class="f">Lieu</label><input name="place" placeholder="Ex. Plage du Coin, Le Carbet">
-          <label class="f">Format des matchs</label><select name="sets"><option value="1">1 set de 21 points</option><option value="3">2 sets gagnants de 21 (3e set en 15)</option></select>
+          <label class="f">Nom du tournoi</label><input name="name" required placeholder="Nom du tournoi" value="">
+          <div class="two"><div><label class="f">Catégorie</label><select name="category" required><option value="" selected disabled>Choisir…</option>${C.CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join("")}</select></div>
+          <div><label class="f">Date</label><input name="date" type="date" value=""></div></div>
+          <label class="f">Lieu</label><input name="place" placeholder="Lieu" value="">
+          <label class="f">Format des matchs</label><select name="sets" required><option value="" selected disabled>Choisir…</option><option value="1">1 set de 21 points</option><option value="3">2 sets gagnants de 21 (3e set en 15)</option></select>
           <div class="row mt"><button class="b" type="submit">Créer le tournoi</button></div>
         </form>
+        <hr><h3>Annuaire</h3>
+        <p class="muted small">${nPlay} joueuses et joueurs · ${nPairs} binômes enregistrés (liste du 22 novembre 2026).</p>
+        <a class="b sec" href="#/joueurs">Voir et modifier l'annuaire</a>
         <hr><h3>Reprendre une sauvegarde</h3>
         <p class="muted small">Pour passer d'un ordinateur à un téléphone : exporte le fichier depuis l'onglet Documents, puis importe-le ici.</p>
         <input type="file" accept="application/json,.json" data-ch="import">
       </div>
     </div>
+  </main>`;
+}
+
+function renderJoueurs() {
+  const db = annuaire.load();
+  const list = (cat) => Object.values(db.players).filter((p) => p.category === cat)
+    .sort((a, b) => (a.nom || "ÿ").localeCompare(b.nom || "ÿ", "fr") || (a.prenom || "").localeCompare(b.prenom || "", "fr"));
+  const pairs = (cat) => Object.values(db.pairs).filter((p) => p.category === cat)
+    .sort((a, b) => pairLabel(db, a).localeCompare(pairLabel(db, b), "fr"));
+  const rowP = (p) => `<li>${p.flag ? `<span class="flag" title="${esc(p.flag)}">!</span>` : ""}<span class="grow"><b>${esc(personName(p))}</b>${p.flag ? `<br><span class="warn small">${esc(p.flag)}</span>` : ""}</span>
+    ${ui.armed === "delplayer:" + p.id ? `<button class="icon armed" data-act="player-del" data-id="${p.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delplayer:${p.id}" aria-label="Supprimer">✕</button>`}</li>`;
+  const rowB = (b) => `<li>${b.flag ? `<span class="flag" title="${esc(b.flag)}">!</span>` : ""}<span class="grow"><b>${esc(pairLabel(db, b))}</b><br><span class="muted small">${esc(personName(db.players[b.a]))} · ${esc(personName(db.players[b.b]))}${b.flag ? `<br><span class="warn">${esc(b.flag)}</span>` : ""}</span></span>
+    ${ui.armed === "delpair:" + b.id ? `<button class="icon armed" data-act="pair-del" data-id="${b.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delpair:${b.id}" aria-label="Supprimer">✕</button>`}</li>`;
+  const opts = (cat) => list(cat).map((p) => `<option value="${p.id}">${esc(personName(p))}</option>`).join("");
+  const block = (cat, title) => `<div class="card"><h2>${title}</h2>
+    <h3>Binômes (${pairs(cat).length})</h3>
+    <ul class="list">${pairs(cat).map(rowB).join("") || `<li class="muted">Aucun binôme.</li>`}</ul>
+    <form data-form="addpair" data-cat="${cat}" class="row mt"><select name="a" required><option value="" disabled selected>Joueur·euse A</option>${opts(cat)}</select>
+      <select name="b" required><option value="" disabled selected>Joueur·euse B</option>${opts(cat)}</select>
+      <input name="short" placeholder="Nom de l'équipe" style="max-width:12rem"><button class="b sm">Enregistrer le binôme</button></form>
+    <h3>Joueuses et joueurs (${list(cat).length})</h3>
+    <ul class="list">${list(cat).map(rowP).join("") || `<li class="muted">Personne pour l'instant.</li>`}</ul>
+    <form data-form="addplayer" data-cat="${cat}" class="row mt"><input name="prenom" placeholder="Prénom"><input name="nom" placeholder="Nom" required><button class="b sm">Ajouter</button></form>
+  </div>`;
+  return `
+  <header class="top"><div class="wrap"><div class="top-row"><a class="back" href="#/" title="Accueil">‹</a><h1>Annuaire LMVB</h1></div></div></header>
+  <main class="wrap">
+    <p class="banner">Liste officielle du 22 novembre 2026. Elle n'est chargée que si l'annuaire de cet appareil est vide : tes modifications ne sont jamais écrasées automatiquement.</p>
+    <div class="cols">${block("F", "Féminin")}${block("M", "Masculin")}</div>
   </main>`;
 }
 
@@ -164,7 +242,10 @@ function tabTeams() {
       <button class="icon" data-act="team-down" data-id="${t.id}" ${i === n - 1 ? "disabled" : ""} aria-label="Descendre">↓</button>
       ${ui.armed === "delteam:" + t.id ? `<button class="icon armed" data-act="team-del" data-id="${t.id}" aria-label="Confirmer">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delteam:${t.id}" aria-label="Supprimer">✕</button>`}
     </li>`).join("")}</ol>
-    <form data-form="addteam" class="row mt"><input class="grow" name="name" placeholder="Nom / Nom (ex. Garcy / Homo)" required><button class="b">Ajouter</button></form>
+    ${(() => { const db = annuaire.load(); const code = catCode(m.category); const used = new Set(teams.map((x) => x.pairId).filter(Boolean));
+      const avail = Object.values(db.pairs).filter((b) => (!code || b.category === code) && !used.has(b.id));
+      return avail.length ? `<div class="row mt"><select class="grow" data-ch="add-pair"><option value="">Ajouter un binôme enregistré…</option>${avail.map((b) => `<option value="${b.id}">${esc(pairLabel(db, b))}</option>`).join("")}</select></div>` : `<p class="muted small">${code ? "Tous les binômes de cette catégorie sont déjà dans le tournoi, ou l'annuaire est vide." : ""}</p>`; })()}
+    <form data-form="addteam" class="row mt"><input class="grow" name="name" placeholder="Nom / Nom" required><button class="b">Ajouter</button></form>
     <details class="mt"><summary>Coller une liste d'équipes</summary>
       <form data-form="bulk"><textarea name="list" placeholder="Une équipe par ligne, dans l'ordre du classement"></textarea><button class="b mt">Ajouter la liste</button></form>
     </details>
@@ -175,7 +256,7 @@ function tabTeams() {
     <div class="row"><label class="f grow">Nombre de poules</label><input class="num" type="number" min="1" max="12" value="${nPools}" data-ch="npools"></div>
     <p>${n ? `Tailles : ${sizes.map((s, i) => `Poule ${i + 1} : <b>${s}</b>`).join(" · ")}` : "Ajoute d'abord des équipes."}</p>
     ${bad && n ? `<p class="warn">Attention : une poule n'aurait pas entre 3 et 5 équipes. Change le nombre de poules.</p>` : ""}
-    <label class="f">Terrains (optionnel, séparés par des virgules, dans l'ordre des poules)</label><input data-ch="courts" value="${esc(ui.courts || "")}" placeholder="T1, T2, T3, T3">
+    <label class="f">Terrains (optionnel, séparés par des virgules, dans l'ordre des poules)</label><input data-ch="courts" value="${esc(ui.courts || "")}" placeholder="Terrains, séparés par une virgule">
     <div class="row mt">${C.poolsOf(doc).length ? armBtn("genpools", "Générer les poules", "Remplacer les poules actuelles ?", "") : `<button class="b" data-act="genpools" ${!n || bad ? "disabled" : ""}>Générer les poules</button>`}</div>
   </div>
   </div>`;
@@ -203,7 +284,7 @@ function tabPools() {
   ${!readOnly && unassigned.length ? `<div class="banner">${unassigned.length} équipe(s) sans poule : ${unassigned.map((t) => esc(t.name)).join(", ")}.</div>` : ""}
   ${!pools.length ? `<div class="card"><p>Aucune poule. ${readOnly ? "" : "Génère-les depuis l'onglet <b>Équipes</b>, ou ajoute une poule ci-dessous."}</p></div>` : ""}
   <div class="pools-grid">${pools.map((p) => poolCard(p, unassigned)).join("")}</div>
-  ${readOnly ? "" : `<div class="card"><form data-form="addpool" class="row"><input class="grow" name="name" placeholder="Nom de la nouvelle poule (ex. 5)" required><input name="court" placeholder="Terrain" style="max-width:8rem"><button class="b">Ajouter une poule</button></form></div>`}`;
+  ${readOnly ? "" : `<div class="card"><form data-form="addpool" class="row"><input class="grow" name="name" placeholder="Nom de la poule" required><input name="court" placeholder="Terrain" style="max-width:8rem"><button class="b">Ajouter une poule</button></form></div>`}`;
 }
 function poolCard(p, unassigned) {
   const teams = C.poolTeams(doc, p.id), matches = C.poolMatches(doc, p.id), rank = C.rankPool(doc, p.id);
@@ -382,7 +463,7 @@ function openMatchSheet(m) {
     <div class="setrow head"><span class="l"></span><span class="hh">A</span><span></span><span class="hh">B</span></div>
     ${setRows}
     <label class="f">Forfait</label><select id="bs-ff"><option value="">Pas de forfait</option><option value="A" ${ff === "A" ? "selected" : ""}>Forfait de A (${esc(C.shortName(doc, r.a))})</option><option value="B" ${ff === "B" ? "selected" : ""}>Forfait de B (${esc(C.shortName(doc, r.b))})</option></select>
-    <div class="two"><div><label class="f">Heure</label><input id="bs-time" value="${esc(info.time || "")}" placeholder="14h30"></div><div><label class="f">Terrain</label><input id="bs-court" value="${esc(info.court || "")}" placeholder="T1"></div></div>
+    <div class="two"><div><label class="f">Heure</label><input id="bs-time" value="${esc(info.time || "")}" placeholder="Heure"></div><div><label class="f">Terrain</label><input id="bs-court" value="${esc(info.court || "")}" placeholder="Terrain"></div></div>
     <p class="err" id="bs-err"></p>
     <div class="row mt"><button class="b grow" data-act="bm-save" data-v="${m}">Valider</button>${res ? `<button class="b danger" data-act="bm-clear" data-v="${m}">Effacer</button>` : ""}</div></div>`;
   $sheet.classList.remove("hidden"); $sheet.setAttribute("aria-hidden", "false");
@@ -523,6 +604,8 @@ const actions = {
   "team-up": (_, el) => swapOrder(C.teamsOf(doc), el.dataset.id, -1, "order"),
   "team-down": (_, el) => swapOrder(C.teamsOf(doc), el.dataset.id, 1, "order"),
   "team-del": (_, el) => { ui.armed = null; doArmed("delteam:" + el.dataset.id); },
+  "player-del": (_, el) => { ui.armed = null; doArmed("delplayer:" + el.dataset.id); },
+  "pair-del": (_, el) => { ui.armed = null; doArmed("delpair:" + el.dataset.id); },
   genpools: () => doArmed("genpools"),
   "pt-up": (_, el) => { const t = doc.teams[el.dataset.id]; swapOrder(C.poolTeams(doc, t.poolId), el.dataset.id, -1, "poolOrder"); },
   "pt-remove": (_, el) => commit((d) => { const t = d.teams[el.dataset.id]; const pid = t.poolId; delete t.poolId; for (const [id, m] of Object.entries(d.matches)) if (m.poolId === pid && (m.a === t.id || m.b === t.id)) delete d.matches[id]; }),
@@ -563,7 +646,22 @@ const actions = {
 };
 function doArmed(key) {
   const [k, id] = key.split(":");
+  if (k === "wipeall") {
+    store.clearAll();
+    doc = null; ui.page = "home"; ui.armed = null;
+    if (location.hash && location.hash !== "#/") location.hash = "#/";
+    else { annuaire.load(); render(); }
+    toast("Tournois effacés. L'annuaire officiel a été rechargé.");
+    return;
+  }
   if (k === "deltour") { store.remove(doc.id); location.hash = "#/"; return; }
+  if (k === "delplayer") {
+    const db = annuaire.load();
+    delete db.players[id];
+    for (const [pid, b] of Object.entries(db.pairs)) if (b.a === id || b.b === id) delete db.pairs[pid];
+    db.userTouched = true; annuaire.save(db); return render();
+  }
+  if (k === "delpair") { const db = annuaire.load(); delete db.pairs[id]; db.userTouched = true; annuaire.save(db); return render(); }
   if (k === "delteam") return commit((d) => { delete d.teams[id]; for (const [mid, m] of Object.entries(d.matches)) if (m.a === id || m.b === id) delete d.matches[mid]; d.bracket.seeds = (d.bracket.seeds || []).map((s) => (s === id ? null : s)); });
   if (k === "delpool") return commit((d) => { delete d.pools[id]; for (const t of Object.values(d.teams)) if (t.poolId === id) delete t.poolId; for (const [mid, m] of Object.entries(d.matches)) if (m.poolId === id) delete d.matches[mid]; });
   if (k === "regen") return commit((d) => regenPoolMatches(d, id));
@@ -597,12 +695,27 @@ document.addEventListener("submit", (e) => {
   e.preventDefault();
   const data = Object.fromEntries(new FormData(f));
   if (f.dataset.form === "create") {
+    if (!data.category || !data.sets || !data.name.trim()) return toast("Indique le nom, la catégorie et le format");
     const d = C.emptyDoc(C.uid("x"));
-    Object.assign(d.meta, { name: data.name.trim(), category: data.category, date: data.date, place: data.place.trim(), sets: +data.sets });
+    Object.assign(d.meta, { name: data.name.trim(), category: data.category, date: data.date, place: (data.place || "").trim(), sets: +data.sets });
     store.save(d); location.hash = `#/t/${d.id}/equipes`;
   } else if (f.dataset.form === "addteam") { addTeams([data.name]); setTimeout(() => document.querySelector('form[data-form="addteam"] input')?.focus(), 0); }
   else if (f.dataset.form === "bulk") addTeams(String(data.list).split(/\r?\n/));
   else if (f.dataset.form === "addpool") commit((d) => { const pid = C.uid("p"); d.pools[pid] = { name: data.name.trim(), court: (data.court || "").trim(), order: nextOrder(d.pools) }; });
+  else if (f.dataset.form === "addplayer") {
+    const nom = (data.nom || "").trim(), prenom = (data.prenom || "").trim();
+    if (!nom && !prenom) return;
+    const db = annuaire.load();
+    const id = C.uid("p");
+    db.players[id] = { id, nom, prenom, category: f.dataset.cat, flag: "" };
+    db.userTouched = true; annuaire.save(db); render();
+  } else if (f.dataset.form === "addpair") {
+    if (!data.a || !data.b || data.a === data.b) return toast("Choisis deux personnes différentes");
+    const db = annuaire.load();
+    const id = C.uid("b");
+    db.pairs[id] = { id, a: data.a, b: data.b, short: (data.short || "").trim(), category: f.dataset.cat, flag: "" };
+    db.userTouched = true; annuaire.save(db); render();
+  }
 });
 function readSets(kind, id) {
   const ins = [...document.querySelectorAll(`[data-ch="${kind}-set"][data-id="${id}"]`)];
@@ -614,6 +727,14 @@ function readSets(kind, id) {
 document.addEventListener("change", (e) => {
   const el = e.target, ch = el.dataset?.ch; if (!ch) return;
   const id = el.dataset.id;
+  if (ch === "add-pair") {
+    const db = annuaire.load(), b = db.pairs[el.value];
+    if (!b) return;
+    const name = pairLabel(db, b);
+    if (C.teamsOf(doc).some((t) => t.pairId === b.id || t.name === name)) return toast("Ce binôme est déjà dans le tournoi");
+    commit((d) => { d.teams[C.uid("t")] = { name, order: nextOrder(d.teams), pairId: b.id }; });
+    return;
+  }
   if (ch === "import") {
     const file = el.files[0]; if (!file) return;
     file.text().then((t) => { const d = JSON.parse(t); if (!d || !d.meta || !d.teams) throw new Error(); if (!d.id) d.id = C.uid("x"); if (store.load(d.id)) d.id = C.uid("x"); store.save(d); location.hash = `#/t/${d.id}/equipes`; }).catch(() => toast("Fichier non reconnu"));
