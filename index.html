@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Beach Volley Martinique — Poules & Tableaux</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; --text: #e2e8f0;
+    --muted: #94a3b8; --win: #22c55e; --lose: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 1.2rem 1rem; background: #020617; border-bottom: 1px solid #334155; text-align: center; }
+  header h1 { margin: 0; font-size: 1.4rem; }
+  header p { margin: 0.3rem 0 0; color: var(--muted); font-size: 0.9rem; }
+  .container { max-width: 1100px; margin: 0 auto; padding: 1rem; }
+  .section { background: var(--card); border-radius: 12px; padding: 1rem; margin-bottom: 1.2rem; border: 1px solid #334155; }
+  .section h2 { margin: 0 0 0.8rem; font-size: 1.1rem; color: var(--accent); }
+  .grid { display: grid; gap: 0.6rem; }
+  @media (min-width: 700px) { .grid-2 { grid-template-columns: 1fr 1fr; } .grid-3 { grid-template-columns: 1fr 1fr 1fr; } }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.2rem; }
+  input, select { width: 100%; padding: 0.5rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: var(--text); }
+  button { background: var(--accent); color: #0f172a; border: none; padding: 0.55rem 1rem; border-radius: 8px; font-weight: 600; cursor: pointer; }
+  button.secondary { background: #334155; color: var(--text); }
+  .match, .pool-match { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 0.8rem; margin-bottom: 0.6rem; }
+  .match-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; font-weight: 600; }
+  .teams { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; }
+  .teams span, .score-input { flex: 1; padding: 0.4rem; background: #1e293b; border-radius: 6px; min-height: 1.8rem; }
+  .vs { color: var(--muted); font-size: 0.8rem; }
+  .actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+  .actions button { flex: 1; min-width: 80px; font-size: 0.8rem; padding: 0.4rem; }
+  .gm { color: var(--win); } .pm { color: var(--lose); }
+  .status { font-size: 0.8rem; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  th, td { padding: 0.4rem; text-align: left; border-bottom: 1px solid #334155; }
+  th { color: var(--muted); }
+  footer { text-align: center; padding: 2rem 1rem; color: var(--muted); font-size: 0.8rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Beach Volley Martinique</h1>
+  <p>Poules (ratio points) → Tableau à double limite</p>
+</header>
+
+<div class="container">
+  <div class="section">
+    <h2>Configuration</h2>
+    <div class="grid grid-3">
+      <div><label>Nom du tournoi</label><input id="tournamentName" value="Open Martinique"></div>
+      <div>
+        <label>Catégorie</label>
+        <select id="category"><option>Hommes</option><option>Femmes</option><option>Mixte</option></select>
+      </div>
+      <div>
+        <label>Format sets</label>
+        <select id="setFormat"><option value="21">Sets à 21</option><option value="15">Sets à 15</option></select>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Poules</h2>
+    <div id="poolsContainer"></div>
+    <button onclick="addPool()">Ajouter une poule</button>
+    <button onclick="calculateRankings()" style="margin-left:0.5rem;">Calculer classements (ratio)</button>
+  </div>
+
+  <div class="section">
+    <h2>Classements des poules</h2>
+    <div id="rankingsContainer"></div>
+  </div>
+
+  <div class="section">
+    <h2>Tableau (positions issues des poules)</h2>
+    <div class="grid grid-2" id="seedTeams"></div>
+    <button onclick="applySeedsToBracket()">Appliquer au tableau</button>
+  </div>
+
+  <div class="section">
+    <h2>Matchs du tableau</h2>
+    <div id="matchesContainer"></div>
+  </div>
+</div>
+
+<footer>Prototype Beach Volley Martinique — GitHub Pages</footer>
+
+<script>
+const MATCHES = [
+  { id: "M4", label: "M4", seedA: "(8)", seedB: "(9)", gmTo: ["M7.B"], pmTo: [] },
+  { id: "M1", label: "M1", seedA: "(5)", seedB: "(12)", gmTo: ["M8.A"], pmTo: [] },
+  { id: "M2", label: "M2", seedA: "(13)", seedB: "(4)", gmTo: ["M8.B"], pmTo: [] },
+  { id: "M3", label: "M3", seedA: "(11)", seedB: "(6)", gmTo: ["M9.A"], pmTo: [] },
+  { id: "M5", label: "M5", seedA: "(7)", seedB: "(10)", gmTo: ["M10.A"], pmTo: [] },
+  { id: "M7", label: "M7", seedA: "(1)", seedB: null, gmTo: ["M17.A"], pmTo: ["M14.A"] },
+  { id: "M8", label: "M8", seedA: null, seedB: null, gmTo: ["M17.B"], pmTo: ["M14.B"] },
+  { id: "M9", label: "M9", seedA: "(3)", seedB: null, gmTo: ["M18.A"], pmTo: ["M13.A"] },
+  { id: "M10", label: "M10", seedA: "(2)", seedB: null, gmTo: ["M18.B"], pmTo: ["M13.B"] },
+  { id: "M17", label: "M17", seedA: null, seedB: null, gmTo: ["FINALE.A"], pmTo: ["PETITE.A"] },
+  { id: "M18", label: "M18", seedA: null, seedB: null, gmTo: ["FINALE.B"], pmTo: ["PETITE.B"] },
+  { id: "M14", label: "M14", seedA: null, seedB: null, gmTo: [], pmTo: [] },
+  { id: "M13", label: "M13", seedA: null, seedB: null, gmTo: [], pmTo: [] },
+  { id: "FINALE", label: "Finale", seedA: null, seedB: null, gmTo: [], pmTo: [] },
+  { id: "PETITE", label: "Petite finale", seedA: null, seedB: null, gmTo: [], pmTo: [] },
+];
+
+const SEEDS = ["(1)","(2)","(3)","(4)","(5)","(6)","(7)","(8)","(9)","(10)","(11)","(12)","(13)"];
+
+let state = {
+  pools: [],
+  rankings: {},
+  teams: {},
+  matches: {}
+};
+
+function init() {
+  MATCHES.forEach(m => {
+    state.matches[m.id] = { teamA: "", teamB: "", winner: null, loser: null };
+  });
+  renderSeeds();
+  renderMatches();
+  renderPools();
+}
+
+function addPool() {
+  const name = prompt("Nom de la poule (ex: A, B, C) :") || `Poule ${state.pools.length + 1}`;
+  state.pools.push({ name, teams: ["", "", "", ""], matches: [] });
+  renderPools();
+}
+
+function renderPools() {
+  const c = document.getElementById("poolsContainer");
+  c.innerHTML = "";
+  state.pools.forEach((p, pi) => {
+    const div = document.createElement("div");
+    div.className = "pool-match";
+    div.innerHTML = `<strong>${p.name}</strong><br>
+      ${p.teams.map((t, ti) => `<input placeholder="Équipe ${ti+1}" value="${t}" onchange="state.pools[${pi}].teams[${ti}]=this.value">`).join("")}
+      <div style="margin-top:0.5rem"><button onclick="addPoolMatch(${pi})">Ajouter match</button></div>
+      <div id="poolMatches-${pi}"></div>`;
+    c.appendChild(div);
+    renderPoolMatches(pi);
+  });
+}
+
+function addPoolMatch(pi) {
+  state.pools[pi].matches.push({ a: 0, b: 1, ptsA: 0, ptsB: 0 });
+  renderPoolMatches(pi);
+}
+
+function renderPoolMatches(pi) {
+  const c = document.getElementById(`poolMatches-${pi}`);
+  if (!c) return;
+  c.innerHTML = state.pools[pi].matches.map((m, mi) => `
+    <div style="display:flex;gap:0.4rem;margin-top:0.4rem;align-items:center;">
+      <select onchange="state.pools[${pi}].matches[${mi}].a=+this.value">${state.pools[pi].teams.map((t,i)=>`<option value="${i}" ${m.a===i?'selected':''}>${t||`Éq${i+1}`}</option>`).join("")}</select>
+      <input type="number" placeholder="Pts" value="${m.ptsA}" style="width:60px" onchange="state.pools[${pi}].matches[${mi}].ptsA=+this.value">
+      vs
+      <input type="number" placeholder="Pts" value="${m.ptsB}" style="width:60px" onchange="state.pools[${pi}].matches[${mi}].ptsB=+this.value">
+      <select onchange="state.pools[${pi}].matches[${mi}].b=+this.value">${state.pools[pi].teams.map((t,i)=>`<option value="${i}" ${m.b===i?'selected':''}>${t||`Éq${i+1}`}</option>`).join("")}</select>
+    </div>`).join("");
+}
+
+function calculateRankings() {
+  state.rankings = {};
+  state.pools.forEach(p => {
+    const stats = {};
+    p.teams.forEach((t, i) => {
+      if (t) stats[t] = { ptsFor: 0, ptsAgainst: 0, wins: 0 };
+    });
+    p.matches.forEach(m => {
+      const ta = p.teams[m.a], tb = p.teams[m.b];
+      if (!ta || !tb) return;
+      stats[ta].ptsFor += m.ptsA; stats[ta].ptsAgainst += m.ptsB;
+      stats[tb].ptsFor += m.ptsB; stats[tb].ptsAgainst += m.ptsA;
+      if (m.ptsA > m.ptsB) stats[ta].wins++; else if (m.ptsB > m.ptsA) stats[tb].wins++;
+    });
+    const ranked = Object.entries(stats)
+      .map(([name, s]) => ({ name, ratio: s.ptsAgainst ? (s.ptsFor / s.ptsAgainst).toFixed(3) : 0, ...s }))
+      .sort((a, b) => b.wins - a.wins || b.ratio - a.ratio);
+    state.rankings[p.name] = ranked;
+  });
+  renderRankings();
+}
+
+function renderRankings() {
+  const c = document.getElementById("rankingsContainer");
+  c.innerHTML = "";
+  Object.entries(state.rankings).forEach(([name, list]) => {
+    c.innerHTML += `<h3>${name}</h3><table><tr><th>#</th><th>Équipe</th><th>V</th><th>Pts+</th><th>Pts-</th><th>Ratio</th></tr>
+      ${list.map((t,i)=>`<tr><td>${i+1}</td><td>${t.name}</td><td>${t.wins}</td><td>${t.ptsFor}</td><td>${t.ptsAgainst}</td><td>${t.ratio}</td></tr>`).join("")}
+    </table>`;
+  });
+}
+
+function renderSeeds() {
+  const c = document.getElementById("seedTeams");
+  c.innerHTML = SEEDS.map(s => `<div><label>${s}</label><input id="seed-${s}" placeholder="Équipe"></div>`).join("");
+}
+
+function applySeedsToBracket() {
+  SEEDS.forEach(s => {
+    const val = document.getElementById(`seed-${s}`)?.value.trim();
+    if (val) state.teams[s] = val;
+  });
+  MATCHES.forEach(m => {
+    if (m.seedA && state.teams[m.seedA]) state.matches[m.id].teamA = state.teams[m.seedA];
+    if (m.seedB && state.teams[m.seedB]) state.matches[m.id].teamB = state.teams[m.seedB];
+  });
+  renderMatches();
+}
+
+function setResult(matchId, side) {
+  const m = state.matches[matchId];
+  if (!m.teamA || !m.teamB) return alert("Équipes manquantes");
+  const winner = side === "A" ? m.teamA : m.teamB;
+  const loser = side === "A" ? m.teamB : m.teamA;
+  m.winner = winner; m.loser = loser;
+  const def = MATCHES.find(x => x.id === matchId);
+  def.gmTo.forEach(t => place(t, winner));
+  def.pmTo.forEach(t => place(t, loser));
+  renderMatches();
+}
+
+function place(target, name) {
+  const [id, side] = target.split(".");
+  if (state.matches[id]) state.matches[id][side === "A" ? "teamA" : "teamB"] = name;
+}
+
+function renderMatches() {
+  const c = document.getElementById("matchesContainer");
+  c.innerHTML = MATCHES.map(def => {
+    const m = state.matches[def.id];
+    return `<div class="match">
+      <div class="match-header"><span>${def.label}</span><span class="status">${m.winner ? "Terminé" : ""}</span></div>
+      <div class="teams"><span>${m.teamA || "—"}</span><span class="vs">vs</span><span>${m.teamB || "—"}</span></div>
+      ${m.winner ? `<div class="status gm">Gagnant : ${m.winner}</div>` : ""}
+      <div class="actions">
+        <button onclick="setResult('${def.id}','A')">Gagnant A</button>
+        <button onclick="setResult('${def.id}','B')">Gagnant B</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+init();
+</script>
+</body>
+</html>
