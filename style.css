@@ -105,7 +105,7 @@ table.big{font-size:.92rem}
 .sheet .setrow input.num{width:3.3rem}
 /* ---------- Tableau 16 double élimination (reprise du modèle) ---------- */
 .bracket-scroll{overflow:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:#fff}
-.de16{--c:var(--F);--t:#e8f1fa;position:relative;width:calc(297*var(--u));height:calc(210*var(--u));font-family:Inter,system-ui,sans-serif;color:#1b1f24;font-size:calc(2.2*var(--u))}
+.de16{--c:var(--F);--t:#e8f1fa;--pw:297;--ph:210;position:relative;width:calc(var(--pw)*var(--u));height:calc(var(--ph)*var(--u));font-family:Inter,system-ui,sans-serif;color:#1b1f24;font-size:calc(2.2*var(--u))}
 .de16.H{--c:var(--H);--t:#fbeee2}.de16.M{--c:var(--M);--t:#efe8fb}
 .de16 .hdr{position:absolute;display:flex;align-items:stretch;border-bottom:calc(.6*var(--u)) solid var(--c);padding-bottom:calc(1.5*var(--u))}
 .de16 .dbadge{background:var(--c);color:#fff;font-weight:800;font-size:calc(4.6*var(--u));display:flex;align-items:center;justify-content:center;width:calc(19*var(--u));border-radius:calc(1.5*var(--u));margin-right:calc(4*var(--u))}
@@ -188,3 +188,7 @@ table.ps td.score{font-weight:800;font-size:11pt;min-width:16mm}
 .combo-row{align-items:flex-start}
 .seedgrid .combo{min-width:0}
 @media(max-width:699px){.combo{min-width:100%}.combo-row .combo{flex-basis:100%}}
+
+.insc-count{font-size:1.35rem;font-weight:800;margin:.2rem 0 .4rem}
+.insc-count b{font-size:1.7rem}
+.pair-edit{background:#eef4fb}

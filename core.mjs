@@ -5,16 +5,31 @@ export const uid = (p = "") => p + Math.random().toString(36).slice(2, 8) + Date
 
 export function emptyDoc(id) {
   return {
-    id, version: 3,
+    id, version: 6,
     meta: { name: "", category: "Féminin", date: "", place: "", sets: 1, created: Date.now(), updated: Date.now() },
-    teams: {}, pools: {}, matches: {},
-    bracket: { seeds: [], results: {}, info: {} },
+    teams: {}, pools: {}, matches: {}, pairs: {},
+    bracket: { seeds: [], results: {}, info: {}, nTeams: null, size: null },
   };
 }
 
 // ---------- Accès ----------
 const vals = (m) => Object.entries(m || {}).map(([id, v]) => ({ ...v, id }));
 export const teamsOf = (d) => vals(d.teams).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+export const pairsOf = (d) => vals(d.pairs).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+export function nTeamsOf(d) {
+  const manual = d.bracket && d.bracket.nTeams;
+  if (manual && manual > 0) return manual;
+  const np = pairsOf(d).length;
+  if (np) return np;
+  return teamsOf(d).length;
+}
+export function autoSizeFor(n) { return n <= 8 ? 8 : n <= 16 ? 16 : 32; }
+export function sizeOf(d) {
+  const s = d.bracket && d.bracket.size;
+  if (s === 8 || s === 16 || s === 32) return s;
+  return autoSizeFor(nTeamsOf(d) || 16);
+}
+export const specOf = (d) => bracketSpec(sizeOf(d));
 export const poolsOf = (d) => vals(d.pools).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 export const poolTeams = (d, pid) => vals(d.teams).filter((t) => t.poolId === pid).sort((a, b) => (a.poolOrder ?? 0) - (b.poolOrder ?? 0));
 export const poolMatches = (d, pid) => vals(d.matches).filter((m) => m.poolId === pid).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -133,7 +148,113 @@ export function poolSchedule(n) {
   return out;
 }
 
-// ---------- Tableau 16 double élimination (formule FFvolley, modèle de Louis : M1 à M30) ----------
+// ---------- Tableau double élimination (8, 16 ou 32) ----------
+// Taille 16 : modèle de Louis, numérotation et flux M1–M30 conservés tels quels.
+function seedOrder(n) {
+  let o = [1];
+  while (o.length < n) {
+    const s = o.length * 2;
+    o = o.flatMap((x) => [x, s + 1 - x]);
+  }
+  return o;
+}
+function ordinalFr(n) { return n === 1 ? "1er" : n === 2 ? "2e" : n === 3 ? "3e" : n === 4 ? "4e" : n === 5 ? "5e" : `${n}e`; }
+
+function buildDE(size) {
+  const G = {}, STAGE = {}, titles = {}, LB = new Set(), ORDER = [];
+  const wRounds = Math.log2(size) - 1;
+  const W = [];
+  const lGroups = [];
+  let next = 1;
+  const mid = () => { const id = next++; ORDER.push(id); return id; };
+
+  const r1 = [];
+  const seeds = seedOrder(size);
+  for (let i = 0; i < size; i += 2) {
+    const id = mid();
+    G[id] = [["S", seeds[i]], ["S", seeds[i + 1]]];
+    STAGE[id] = `TG · ${ordinalFr(1)} tour`;
+    r1.push(id);
+  }
+  W[1] = r1;
+  for (let r = 2; r <= wRounds; r++) {
+    const prev = W[r - 1], cur = [];
+    for (let i = 0; i < prev.length / 2; i++) {
+      const id = mid();
+      G[id] = [["W", prev[2 * i]], ["W", prev[2 * i + 1]]];
+      STAGE[id] = `TG · ${ordinalFr(r)} tour`;
+      cur.push(id);
+    }
+    W[r] = cur;
+  }
+
+  let L = [];
+  const wr1 = W[1];
+  for (let i = 0; i < wr1.length / 2; i++) {
+    const id = mid();
+    G[id] = [["L", wr1[2 * i]], ["L", wr1[2 * i + 1]]];
+    STAGE[id] = `TP · ${ordinalFr(1)} tour`;
+    LB.add(id);
+    L.push(id);
+  }
+  lGroups.push(L.slice());
+  let lTour = 2;
+  for (let r = 2; r <= wRounds; r++) {
+    const wr = W[r];
+    if (L.length !== wr.length) throw new Error(`tableau ${size} : écart au tour ${r} (TP ${L.length}, TG ${wr.length})`);
+    const fed = [];
+    for (let i = 0; i < L.length; i++) {
+      const id = mid();
+      G[id] = [["W", L[i]], ["L", wr[wr.length - 1 - i]]];
+      STAGE[id] = `TP · ${ordinalFr(lTour)} tour`;
+      LB.add(id);
+      fed.push(id);
+    }
+    lTour++;
+    lGroups.push(fed);
+    L = fed;
+    if (r < wRounds && L.length > 2) {
+      const cons = [];
+      for (let i = 0; i < L.length / 2; i++) {
+        const id = mid();
+        G[id] = [["W", L[2 * i]], ["W", L[2 * i + 1]]];
+        STAGE[id] = `TP · ${ordinalFr(lTour)} tour`;
+        LB.add(id);
+        cons.push(id);
+      }
+      lTour++;
+      lGroups.push(cons);
+      L = cons;
+    }
+  }
+  if (L.length !== 2 || W[wRounds].length !== 2) throw new Error(`tableau ${size} : finales mal formées`);
+
+  const [wa, wb] = W[wRounds];
+  const [la, lb] = L;
+  const demi1 = mid();
+  G[demi1] = [["W", wa], ["W", la]];
+  STAGE[demi1] = "Demi-finale";
+  titles[demi1] = `M${demi1} · ½`;
+  const demi2 = mid();
+  G[demi2] = [["W", wb], ["W", lb]];
+  STAGE[demi2] = "Demi-finale";
+  titles[demi2] = `M${demi2} · ½`;
+  const third = mid();
+  G[third] = [["L", demi1], ["L", demi2]];
+  STAGE[third] = "Match 3e place";
+  titles[third] = `M${third} · 3e pl.`;
+  const finale = mid();
+  G[finale] = [["W", demi1], ["W", demi2]];
+  STAGE[finale] = "Finale";
+  titles[finale] = `M${finale} · FINALE`;
+
+  const nMatches = 2 * size - 2;
+  if (ORDER.length !== nMatches) throw new Error(`tableau ${size} : ${ORDER.length} matchs au lieu de ${nMatches}`);
+
+  return { size, G, STAGE, titles, LB, ORDER, W, lGroups, demi: [demi1, demi2], third, finale, nMatches };
+}
+
+// Formule FFvolley / Louis, M1 à M30 — ne pas modifier le graphe ni les numéros.
 export const R1 = { 1: [1, 16], 2: [9, 8], 3: [5, 12], 4: [13, 4], 5: [3, 14], 6: [11, 6], 7: [7, 10], 8: [15, 2] };
 export const G = {};
 for (const [m, [a, b]] of Object.entries(R1)) G[m] = [["S", a], ["S", b]];
@@ -157,20 +278,50 @@ for (let m = 9; m <= 12; m++) STAGE[m] = "TP · 1er tour";
 for (let m = 17; m <= 20; m++) STAGE[m] = "TP · 2e tour";
 STAGE[23] = STAGE[24] = "TP · 3e tour"; STAGE[25] = STAGE[26] = "TP · 4e tour";
 STAGE[27] = STAGE[28] = "Demi-finale"; STAGE[29] = "Match 3e place"; STAGE[30] = "Finale";
-export function dest(m) {
+
+const SPEC16 = {
+  size: 16, G, STAGE, titles: { 27: "M27 · ½", 28: "M28 · ½", 30: "M30 · FINALE", 29: "M29 · 3e pl." },
+  LB, ORDER, finale: 30, third: 29, demi: [27, 28], nMatches: 30,
+  lGroups: [[9, 10, 11, 12], [17, 18, 19, 20], [23, 24], [25, 26]],
+  W: { 1: [1, 2, 3, 4, 5, 6, 7, 8], 2: [13, 14, 15, 16], 3: [21, 22] },
+};
+
+const SPEC8 = buildDE(8);
+const SPEC32 = buildDE(32);
+const SPECS = { 8: SPEC8, 16: SPEC16, 32: SPEC32 };
+export function bracketSpec(size) { return SPECS[size] || SPEC16; }
+
+export function dest(m, Gmap = G) {
   let w = null, l = null;
-  for (const [x, [a, b]] of Object.entries(G)) for (const s of [a, b]) { if (s[1] === m && s[0] === "W") w = +x; if (s[1] === m && s[0] === "L") l = +x; }
+  for (const [x, [a, b]] of Object.entries(Gmap)) for (const s of [a, b]) { if (s[1] === m && s[0] === "W") w = +x; if (s[1] === m && s[0] === "L") l = +x; }
   return [w, l];
+}
+
+function placingsFrom(spec, res) {
+  const placings = [];
+  const put = (place, ids) => { const x = ids.filter((t) => t && t !== BYE); if (x.length) placings.push({ place, ids: x }); };
+  const fin = res[spec.finale], thi = res[spec.third];
+  if (fin && fin.status === "done") { put(1, [fin.winner]); put(2, [fin.loser]); }
+  if (thi && thi.status === "done") { put(3, [thi.winner]); put(4, [thi.loser]); }
+  const lost = (ms) => ms.map((m) => res[m]).filter((r) => r && r.status === "done").map((r) => r.loser);
+  let place = 5;
+  for (let i = spec.lGroups.length - 1; i >= 0; i--) {
+    const grp = spec.lGroups[i];
+    put(place, lost(grp));
+    place += grp.length;
+  }
+  return placings;
 }
 
 // Résout tout le tableau à partir des têtes de série et des résultats saisis.
 export function resolveBracket(d) {
+  const spec = specOf(d);
   const seeds = d.bracket.seeds || [], results = d.bracket.results || {};
   const res = {};
   const seedTeam = (s) => { const t = seeds[s - 1]; return t && d.teams[t] ? t : BYE; };
   const slot = ([k, v]) => { if (k === "S") return seedTeam(v); const r = res[v]; if (!r || !r.winner) return null; return k === "W" ? r.winner : r.loser; };
-  for (const m of ORDER) {
-    const [sa, sb] = G[m];
+  for (const m of spec.ORDER) {
+    const [sa, sb] = spec.G[m];
     const a = slot(sa), b = slot(sb);
     const o = { m, a, b, winner: null, loser: null, status: "pending", s: null, forfeit: null };
     if (a !== null && b !== null) {
@@ -185,20 +336,14 @@ export function resolveBracket(d) {
     } else if ((a === BYE && b === null) || (b === BYE && a === null)) o.status = "waiting-bye";
     res[m] = o;
   }
-  // Classement final du tableau
-  const placings = [];
-  const put = (place, ids) => { const x = ids.filter((t) => t && t !== BYE); if (x.length) placings.push({ place, ids: x }); };
-  if (res[30].status === "done") { put(1, [res[30].winner]); put(2, [res[30].loser]); }
-  if (res[29].status === "done") { put(3, [res[29].winner]); put(4, [res[29].loser]); }
-  const lost = (ms) => ms.map((m) => res[m]).filter((r) => r.status === "done").map((r) => r.loser);
-  put(5, lost([25, 26])); put(7, lost([23, 24])); put(9, lost([17, 18, 19, 20])); put(13, lost([9, 10, 11, 12]));
-  return { res, placings, champion: res[30].status === "done" ? res[30].winner : null };
+  return { res, placings: placingsFrom(spec, res), champion: res[spec.finale] && res[spec.finale].status === "done" ? res[spec.finale].winner : null, spec };
 }
 
 // Progression d'une équipe dans le tableau
 export function bracketPath(d, br, tid) {
   const out = [];
-  for (const m of ORDER) {
+  const order = (br.spec || specOf(d)).ORDER;
+  for (const m of order) {
     const r = br.res[m];
     if (r.a !== tid && r.b !== tid) continue;
     if (r.status === "done") out.push({ m, won: r.winner === tid, vs: r.a === tid ? r.b : r.a, s: r.s, forfeit: r.forfeit, me: r.a === tid ? "A" : "B" });
@@ -217,7 +362,7 @@ export function overallStats(d) {
     if (sc && st[m.a] && st[m.b]) addGame(st, m.a, m.b, sc, `${fmtSets(m.s) || "forfait"} (poule ${p.name})`);
   }
   const br = resolveBracket(d);
-  for (const m of ORDER) {
+  for (const m of br.spec.ORDER) {
     const r = br.res[m];
     if (r.status === "done" && st[r.a] && st[r.b]) addGame(st, r.a, r.b, r.sc, `${fmtSets(r.s) || "forfait"} (M${m})`);
   }

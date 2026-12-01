@@ -4,13 +4,38 @@ import { seedDatabase } from "./joueurs-seed.mjs";
 const $app = document.getElementById("app");
 const $sheet = document.getElementById("sheet");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const VER = "v5";
+const VER = "v6";
+const PREV = "v5";
 const IDX = `lmbv:${VER}:index`, KEY = (id) => `lmbv:${VER}:t:${id}`, PDB = `lmbv:${VER}:players`;
+const readJson = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+function normalizeDoc(d) {
+  if (!d) return d;
+  if (!d.pairs) d.pairs = {};
+  if (!d.bracket) d.bracket = { seeds: [], results: {}, info: {}, nTeams: null, size: null };
+  if (!("nTeams" in d.bracket)) d.bracket.nTeams = null;
+  if (!("size" in d.bracket)) d.bracket.size = null;
+  return d;
+}
 
 // ---------------- Stockage local (sauvegarde automatique) ----------------
 const store = {
-  index() { try { return JSON.parse(localStorage.getItem(IDX)) || []; } catch { return []; } },
-  load(id) { try { return JSON.parse(localStorage.getItem(KEY(id))); } catch { return null; } },
+  index() {
+    try {
+      const cur = JSON.parse(localStorage.getItem(IDX));
+      if (Array.isArray(cur)) return cur;
+    } catch {}
+    const old = readJson(`lmbv:${PREV}:index`);
+    if (Array.isArray(old) && old.length) {
+      old.forEach((t) => {
+        const d = readJson(`lmbv:${PREV}:t:${t.id}`);
+        if (d) localStorage.setItem(KEY(d.id), JSON.stringify(normalizeDoc(d)));
+      });
+      localStorage.setItem(IDX, JSON.stringify(old));
+      return old;
+    }
+    return [];
+  },
+  load(id) { try { return normalizeDoc(JSON.parse(localStorage.getItem(KEY(id)))); } catch { return null; } },
   save(doc) {
     doc.meta.updated = Date.now();
     localStorage.setItem(KEY(doc.id), JSON.stringify(doc));
@@ -37,11 +62,20 @@ const annuaire = {
       const raw = localStorage.getItem(PDB);
       if (raw !== null) {
         const db = JSON.parse(raw);
-        if (db && typeof db.players === "object") return db;
+        if (db && typeof db.players === "object") {
+          if (db.pairs) { delete db.pairs; this.save(db); }
+          return db;
+        }
       }
     } catch {}
+    const old = readJson(`lmbv:${PREV}:players`);
+    if (old && typeof old.players === "object" && Object.keys(old.players).length) {
+      const db = { players: old.players, seededFrom: old.seededFrom, userTouched: old.userTouched, migratedFrom: PREV };
+      this.save(db);
+      return db;
+    }
     const db = seedDatabase();
-    localStorage.setItem(PDB, JSON.stringify(db));
+    this.save(db);
     return db;
   },
   save(db) { localStorage.setItem(PDB, JSON.stringify(db)); },
@@ -150,7 +184,7 @@ function filterAnnuaire(q) {
 
 let doc = null;          // tournoi ouvert
 let readOnly = false;    // vue publique
-let ui = { tab: "equipes", zoom: 1, armed: null, print: null, savedAt: 0, openPath: null };
+let ui = { tab: "inscriptions", zoom: 1, armed: null, print: null, savedAt: 0, openPath: null, editPair: null };
 
 function commit(fn, opts = {}) {
   if (readOnly || !doc) return;
@@ -188,7 +222,7 @@ async function route() {
   if (kind === "t" && a) {
     const d = store.load(a);
     if (!d) { location.hash = "#/"; return; }
-    doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = b || ui.tab || "equipes";
+    doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = b || ui.tab || "inscriptions";
   } else if (kind === "r" && a) {
     try { doc = await decodeDoc(a); readOnly = true; ui.page = "public"; ui.tab = ["poules", "tableau", "classement", "documents"].includes(b) ? b : "classement"; }
     catch { doc = null; readOnly = true; $app.innerHTML = `<main><div class="card"><h2>Lien invalide</h2><p>Ce lien de résultats est incomplet. Demande un nouveau lien à l'organisation.</p></div></main>`; return; }
@@ -221,17 +255,17 @@ const fmtDate = (s) => { if (!s) return ""; const d = new Date(s + "T12:00:00");
 function renderHome() {
   const list = store.index().sort((a, b) => (b.updated || 0) - (a.updated || 0));
   const db = annuaire.load();
-  const nPlay = Object.keys(db.players || {}).length, nPairs = Object.keys(db.pairs || {}).length;
+  const nPlay = Object.keys(db.players || {}).length;
   return `
   <header class="top"><div class="top-row wrap"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMVB · Tournois de beach-volley</h1></div></header>
   <main class="wrap">
     <div class="home-grid">
       <div class="card"><h2>Mes tournois</h2>
-        ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/equipes"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))} · ${t.teams || 0} équipes</span></span><span class="chev">›</span></a>`).join("")}</div>`
+        ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/inscriptions"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))} · ${t.teams || 0} équipes</span></span><span class="chev">›</span></a>`).join("")}</div>`
           : `<p class="muted">Aucun tournoi pour l'instant. Les champs ci-contre sont vides : remplis-les pour en créer un.</p>`}
         <p class="muted small">Chaque catégorie (féminin, masculin) est un tournoi à part. Les données restent sur cet appareil et sont enregistrées automatiquement.</p>
         <div class="row mt">${armBtn("wipeall", "Nouveau tournoi / Tout effacer", "Tout effacer sur cet appareil ?")}</div>
-        <p class="muted small">Efface tous les tournois et scores de cet appareil. L'annuaire officiel des joueuses, joueurs et binômes du 22 novembre sera rechargé (les modifications faites à l'annuaire seront aussi perdues).</p>
+        <p class="muted small">Efface tous les tournois et scores de cet appareil. L'annuaire officiel des joueuses et joueurs du 22 novembre sera rechargé (les modifications faites à l'annuaire seront aussi perdues).</p>
       </div>
       <div class="card"><h2>Nouveau tournoi</h2>
         <form data-form="create">
@@ -243,7 +277,7 @@ function renderHome() {
           <div class="row mt"><button class="b" type="submit">Créer le tournoi</button></div>
         </form>
         <hr><h3>Annuaire</h3>
-        <p class="muted small">${nPlay} joueuses et joueurs · ${nPairs} binômes enregistrés (liste du 22 novembre 2026).</p>
+        <p class="muted small">${nPlay} joueuses et joueurs enregistrés (liste du 22 novembre 2026). Les paires se composent dans chaque tournoi.</p>
         <a class="b sec" href="#/joueurs">Voir et modifier l'annuaire</a>
         <hr><h3>Reprendre une sauvegarde</h3>
         <p class="muted small">Pour passer d'un ordinateur à un téléphone : exporte le fichier depuis l'onglet Documents, puis importe-le ici.</p>
@@ -258,37 +292,139 @@ function renderJoueurs() {
   const q = ui.annuaireQ || "";
   const list = (cat) => Object.values(db.players).filter((p) => p.category === cat)
     .sort((a, b) => (a.nom || "ÿ").localeCompare(b.nom || "ÿ", "fr") || (a.prenom || "").localeCompare(b.prenom || "", "fr"));
-  const pairs = (cat) => Object.values(db.pairs).filter((p) => p.category === cat)
-    .sort((a, b) => pairLabel(db, a).localeCompare(pairLabel(db, b), "fr"));
   const rowP = (p) => `<li data-annuaire-item data-search="${esc(playerSearch(p))}" ${q && !textMatches(q, playerSearch(p)) ? "hidden" : ""}>${p.flag ? `<span class="flag" title="${esc(p.flag)}">!</span>` : ""}<span class="grow"><b>${esc(personName(p))}</b>${p.flag ? `<br><span class="warn small">${esc(p.flag)}</span>` : ""}</span>
     ${ui.armed === "delplayer:" + p.id ? `<button class="icon armed" data-act="player-del" data-id="${p.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delplayer:${p.id}" aria-label="Supprimer">✕</button>`}</li>`;
-  const rowB = (b) => `<li data-annuaire-item data-search="${esc(pairSearch(db, b))}" ${q && !textMatches(q, pairSearch(db, b)) ? "hidden" : ""}>${b.flag ? `<span class="flag" title="${esc(b.flag)}">!</span>` : ""}<span class="grow"><b>${esc(pairLabel(db, b))}</b><br><span class="muted small">${esc(personName(db.players[b.a]))} · ${esc(personName(db.players[b.b]))}${b.flag ? `<br><span class="warn">${esc(b.flag)}</span>` : ""}</span></span>
-    ${ui.armed === "delpair:" + b.id ? `<button class="icon armed" data-act="pair-del" data-id="${b.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delpair:${b.id}" aria-label="Supprimer">✕</button>`}</li>`;
-  const pOpts = (cat) => list(cat).map((p) => ({ value: p.id, label: personName(p), search: playerSearch(p) }));
-  const block = (cat, title) => `<div class="card"><h2>${title}</h2>
-    <h3>Binômes (${pairs(cat).length})</h3>
-    <ul class="list">${pairs(cat).map(rowB).join("") || `<li class="muted">Aucun binôme.</li>`}</ul>
-    <form data-form="addpair" data-cat="${cat}" class="row mt combo-row">
-      ${comboHTML({ name: "a", placeholder: "Joueur·euse A", options: pOpts(cat) })}
-      ${comboHTML({ name: "b", placeholder: "Joueur·euse B", options: pOpts(cat) })}
-      <input name="short" placeholder="Nom de l'équipe" style="max-width:12rem"><button class="b sm">Enregistrer le binôme</button></form>
-    <h3>Joueuses et joueurs (${list(cat).length})</h3>
+  const block = (cat, title) => `<div class="card"><h2>${title} (${list(cat).length})</h2>
     <ul class="list">${list(cat).map(rowP).join("") || `<li class="muted">Personne pour l'instant.</li>`}</ul>
     <form data-form="addplayer" data-cat="${cat}" class="row mt"><input name="prenom" placeholder="Prénom"><input name="nom" placeholder="Nom" required><button class="b sm">Ajouter</button></form>
   </div>`;
   return `
   <header class="top"><div class="wrap"><div class="top-row"><a class="back" href="#/" title="Accueil">‹</a><h1>Annuaire LMVB</h1></div></div></header>
   <main class="wrap">
-    <p class="banner">Liste officielle du 22 novembre 2026. Elle n'est chargée que si l'annuaire de cet appareil est vide : tes modifications ne sont jamais écrasées automatiquement.</p>
+    <p class="banner">Liste officielle du 22 novembre 2026 (joueuses et joueurs uniquement). Elle n'est chargée que si l'annuaire de cet appareil est vide : tes modifications ne sont jamais écrasées automatiquement. Les paires se composent dans chaque tournoi, elles ne sont pas enregistrées ici.</p>
     <div class="card"><label class="f" for="annuaire-q">Rechercher un nom ou un prénom</label>
       <input type="search" id="annuaire-q" placeholder="Ex. vero, hardy, garcy" value="${esc(q)}" autocomplete="off" spellcheck="false"></div>
     <div class="cols">${block("F", "Féminin")}${block("M", "Masculin")}</div>
   </main>`;
 }
 
-const TABS = [["equipes", "Équipes"], ["poules", "Poules"], ["tableau", "Tableau"], ["classement", "Classement"], ["documents", "Documents"]];
+
+// ---------- Onglet Inscriptions / Composer les paires ----------
+function inscriptionLabel(db, p) {
+  if (p.name) return p.name;
+  const a = p.nameA || personName(db.players[p.a]);
+  const b = p.nameB || personName(db.players[p.b]);
+  return `${a} / ${b}`;
+}
+function lastTournamentWithPairs(exceptId, category) {
+  const list = store.index().filter((t) => t.id !== exceptId).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  const tryDocs = [...list.filter((t) => t.category === category), ...list.filter((t) => t.category !== category)];
+  for (const t of tryDocs) {
+    const d = store.load(t.id);
+    if (d && C.pairsOf(d).length) return d;
+  }
+  return null;
+}
+function addInscription(d, a, b, name) {
+  if (!a || !b || a === b) return "Choisis deux personnes différentes";
+  const used = new Set();
+  C.pairsOf(d).forEach((p) => { used.add(p.a); used.add(p.b); });
+  if (used.has(a) || used.has(b)) return "Cette personne est déjà dans une autre paire de ce tournoi";
+  const db = annuaire.load();
+  const id = C.uid("b"), teamId = C.uid("t");
+  const nameA = personName(db.players[a]), nameB = personName(db.players[b]);
+  const label = (name || "").trim() || `${nameA} / ${nameB}`;
+  d.pairs = d.pairs || {};
+  d.pairs[id] = { id, a, b, name: (name || "").trim(), nameA, nameB, teamId, order: nextOrder(d.pairs) };
+  d.teams[teamId] = { name: label, order: nextOrder(d.teams), pairId: id, playerA: a, playerB: b };
+  return null;
+}
+function updateInscription(d, id, a, b, name) {
+  const p = (d.pairs || {})[id];
+  if (!p) return "Paire introuvable";
+  if (!a || !b || a === b) return "Choisis deux personnes différentes";
+  const used = new Set();
+  C.pairsOf(d).forEach((x) => { if (x.id !== id) { used.add(x.a); used.add(x.b); } });
+  if (used.has(a) || used.has(b)) return "Cette personne est déjà dans une autre paire de ce tournoi";
+  const db = annuaire.load();
+  p.a = a; p.b = b;
+  p.name = (name || "").trim();
+  p.nameA = personName(db.players[a]);
+  p.nameB = personName(db.players[b]);
+  const label = p.name || `${p.nameA} / ${p.nameB}`;
+  if (p.teamId && d.teams[p.teamId]) {
+    d.teams[p.teamId].name = label;
+    d.teams[p.teamId].playerA = a;
+    d.teams[p.teamId].playerB = b;
+  }
+  return null;
+}
+function deleteInscription(d, id) {
+  const p = (d.pairs || {})[id];
+  if (!p) return;
+  const tid = p.teamId;
+  delete d.pairs[id];
+  if (tid && d.teams[tid]) {
+    for (const [mid, m] of Object.entries(d.matches)) if (m.a === tid || m.b === tid) delete d.matches[mid];
+    d.bracket.seeds = (d.bracket.seeds || []).map((s) => (s === tid ? null : s));
+    delete d.teams[tid];
+  }
+}
+function tabInscriptions() {
+  const db = annuaire.load();
+  const pairs = C.pairsOf(doc);
+  const n = pairs.length;
+  const code = catCode(doc.meta.category);
+  const players = Object.values(db.players).filter((p) => !code || p.category === code)
+    .sort((a, b) => (a.nom || "ÿ").localeCompare(b.nom || "ÿ", "fr") || (a.prenom || "").localeCompare(b.prenom || "", "fr"));
+  const used = new Set();
+  pairs.forEach((p) => { used.add(p.a); used.add(p.b); });
+  const editing = ui.editPair && doc.pairs[ui.editPair] ? doc.pairs[ui.editPair] : null;
+  if (editing) { used.delete(editing.a); used.delete(editing.b); }
+  const unpaired = players.filter((p) => !used.has(p.id) && !(editing && (p.id === editing.a || p.id === editing.b))).length;
+  // recount unpaired among all category players not in a pair (including those reserved by the form)
+  const trulyUnpaired = players.filter((p) => !C.pairsOf(doc).some((x) => x.a === p.id || x.b === p.id)).length;
+  const opts = (except) => players.map((p) => ({
+    value: p.id, label: personName(p), search: playerSearch(p),
+    disabled: used.has(p.id) && p.id !== except,
+  }));
+  const prev = lastTournamentWithPairs(doc.id, doc.meta.category);
+  const row = (p, i) => {
+    const lab = inscriptionLabel(db, p);
+    const editingThis = ui.editPair === p.id;
+    return `<li class="${editingThis ? "pair-edit" : ""}"><span class="num-badge">${i + 1}</span>
+      <span class="grow"><b>${esc(lab)}</b><br><span class="muted small">${esc(p.nameA || personName(db.players[p.a]))} · ${esc(p.nameB || personName(db.players[p.b]))}</span></span>
+      ${readOnly ? "" : `${editingThis ? `<button class="icon" data-act="pair-cancel">Annuler</button>` : `<button class="icon" data-act="pair-edit" data-id="${p.id}" aria-label="Modifier">✎</button>`}
+      ${ui.armed === "delinspair:" + p.id ? `<button class="icon armed" data-act="inspair-del" data-id="${p.id}">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delinspair:${p.id}" aria-label="Supprimer">✕</button>`}`}</li>`;
+  };
+  const formTitle = editing ? "Modifier la paire" : "Composer une paire";
+  return `
+  <div class="cols">
+  <div class="card"><h2>Inscriptions / Composer les paires</h2>
+    <p class="insc-count"><b>${n}</b> paire${n > 1 ? "s" : ""} inscrite${n > 1 ? "s" : ""}</p>
+    <p class="muted small">${players.length ? `${trulyUnpaired} joueur·euse${trulyUnpaired > 1 ? "s" : ""} encore sans paire dans cette catégorie.` : "Ajoute des personnes dans l'annuaire pour les inscrire."}
+      ${n ? ` Ce nombre sert automatiquement de « Nombre d'équipes » pour le tableau (${C.autoSizeFor(n) } places, ajustable dans l'onglet Tableau).` : ""}</p>
+    <ol class="list teams">${pairs.map(row).join("") || `<li class="muted">Aucune paire pour l'instant. Choisis deux personnes ci-dessous.</li>`}</ol>
+    ${readOnly ? "" : `<form data-form="addinsc" class="mt">
+      <h3>${formTitle}</h3>
+      <div class="row combo-row">
+        ${comboHTML({ name: "a", placeholder: "Joueur·euse 1", value: editing ? editing.a : "", options: opts(editing ? editing.a : "") })}
+        ${comboHTML({ name: "b", placeholder: "Joueur·euse 2", value: editing ? editing.b : "", options: opts(editing ? editing.b : "") })}
+      </div>
+      <div class="row mt"><input class="grow" name="name" placeholder="Nom de l'équipe (optionnel)" value="${esc(editing ? (editing.name || "") : "")}">
+        ${editing ? `<input type="hidden" name="id" value="${esc(editing.id)}"><button class="b">Enregistrer la modification</button>` : `<button class="b">Inscrire la paire</button>`}
+      </div>
+    </form>
+    ${prev ? `<div class="row mt">${armBtn("reuse-pairs", "Reprendre les paires du dernier tournoi", n ? "Remplacer les paires actuelles ?" : "Reprendre ces paires ?")}</div>
+      <p class="muted small">Part de ${esc(prev.meta.name || "Sans nom")} (${esc(prev.meta.category)}, ${C.pairsOf(prev).length} paires). Rien n'est copié tant que tu ne cliques pas.</p>` : `<p class="muted small">Tu pourras reprendre les paires d'un tournoi précédent une fois qu'un autre tournoi aura des inscriptions.</p>`}
+    <p class="muted small mt">Les personnes déjà inscrites n'apparaissent plus comme choix libre. Une même personne ne peut pas être dans deux paires de ce tournoi.</p>`}
+  </div>
+  </div>`;
+}
+
+const TABS = [["inscriptions", "Inscriptions"], ["equipes", "Équipes"], ["poules", "Poules"], ["tableau", "Tableau"], ["classement", "Classement"], ["documents", "Documents"]];
 function renderTournament() {
-  const tabs = readOnly ? TABS.filter(([k]) => k !== "equipes") : TABS;
+  const tabs = readOnly ? TABS.filter(([k]) => k !== "equipes" && k !== "inscriptions") : TABS;
   if (!tabs.find(([k]) => k === ui.tab)) ui.tab = tabs[0][0];
   const m = doc.meta;
   return `
@@ -303,7 +439,7 @@ function renderTournament() {
   </div></header>
   <main class="wrap">
     ${readOnly ? `<div class="banner">Résultats publiés par l'organisation LMVB — lecture seule.</div>` : ""}
-    ${ui.tab === "equipes" ? tabTeams() : ui.tab === "poules" ? tabPools() : ui.tab === "tableau" ? tabBracket() : ui.tab === "classement" ? tabRanking() : tabDocs()}
+    ${ui.tab === "inscriptions" ? tabInscriptions() : ui.tab === "equipes" ? tabTeams() : ui.tab === "poules" ? tabPools() : ui.tab === "tableau" ? tabBracket() : ui.tab === "classement" ? tabRanking() : tabDocs()}
   </main>`;
 }
 
@@ -329,17 +465,14 @@ function tabTeams() {
     <div class="row mt">${armBtn("deltour", "Supprimer ce tournoi", "Confirmer la suppression")}</div>
   </div>
   <div class="card"><h2>Équipes (${n})</h2>
-    <p class="muted small">L'ordre de la liste sert de classement de départ pour le serpentin (meilleure équipe en premier). Utilise ↑ ↓ pour l'ajuster.</p>
+    <p class="muted small">Les équipes viennent de l'onglet <a href="#/t/${esc(doc.id)}/inscriptions">Inscriptions / Composer les paires</a>. L'ordre sert de classement de départ pour le serpentin (meilleure équipe en premier). Utilise ↑ ↓ pour l'ajuster. Tu peux encore ajouter une équipe à la main si besoin.</p>
     <ol class="list teams">${teams.map((t, i) => `<li><span class="num-badge">${i + 1}</span>
       <input class="grow" data-ch="team-name" data-id="${t.id}" value="${esc(t.name)}" aria-label="Nom de l'équipe">
       <button class="icon" data-act="team-up" data-id="${t.id}" ${i === 0 ? "disabled" : ""} aria-label="Monter">↑</button>
       <button class="icon" data-act="team-down" data-id="${t.id}" ${i === n - 1 ? "disabled" : ""} aria-label="Descendre">↓</button>
       ${ui.armed === "delteam:" + t.id ? `<button class="icon armed" data-act="team-del" data-id="${t.id}" aria-label="Confirmer">Suppr.?</button>` : `<button class="icon" data-act="arm" data-v="delteam:${t.id}" aria-label="Supprimer">✕</button>`}
     </li>`).join("")}</ol>
-    ${(() => { const db = annuaire.load(); const code = catCode(m.category); const used = new Set(teams.map((x) => x.pairId).filter(Boolean));
-      const avail = Object.values(db.pairs).filter((b) => (!code || b.category === code) && !used.has(b.id));
-      return avail.length ? `<div class="row mt">${comboHTML({ dataCh: "add-pair", placeholder: "Ajouter un binôme enregistré…", options: avail.map((b) => ({ value: b.id, label: pairLabel(db, b), search: pairSearch(db, b) })) })}</div>` : `<p class="muted small">${code ? "Tous les binômes de cette catégorie sont déjà dans le tournoi, ou l'annuaire est vide." : ""}</p>`; })()}
-    <form data-form="addteam" class="row mt"><input class="grow" name="name" placeholder="Nom / Nom" required><button class="b">Ajouter</button></form>
+    <form data-form="addteam" class="row mt"><input class="grow" name="name" placeholder="Nom / Nom" required><button class="b">Ajouter à la main</button></form>
     <details class="mt"><summary>Coller une liste d'équipes</summary>
       <form data-form="bulk"><textarea name="list" placeholder="Une équipe par ligne, dans l'ordre du classement"></textarea><button class="b mt">Ajouter la liste</button></form>
     </details>
@@ -413,9 +546,9 @@ function poolCard(p, unassigned) {
   </section>`;
 }
 
-// ---------- Onglet Tableau (modèle de Louis, M1 à M30) ----------
+// ---------- Onglet Tableau (8, 16 ou 32 ; taille 16 = modèle de Louis M1–M30) ----------
 const W = 40.0, RH = 3.6, HH = 3.3, BH = HH + 2 * RH;
-const POS = (() => {
+const LAYOUT16 = (() => {
   const pos = {}, X = [10, 56, 102, 148], XSF = 196, XF = 243;
   for (let i = 0; i < 8; i++) pos[i + 1] = [X[0], 29 + i * 11];
   [[13, 1, 2], [14, 3, 4], [15, 5, 6], [16, 7, 8]].forEach(([m, a, b]) => (pos[m] = [X[1], (pos[a][1] + pos[b][1]) / 2]));
@@ -425,10 +558,52 @@ const POS = (() => {
   pos[23] = [X[2], (pos[17][1] + pos[18][1]) / 2]; pos[24] = [X[2], (pos[19][1] + pos[20][1]) / 2];
   pos[25] = [X[3], pos[23][1]]; pos[26] = [X[3], pos[24][1]];
   pos[27] = [XSF, 90]; pos[28] = [XSF, 126]; pos[30] = [XF + 3, 98]; pos[29] = [XF + 3, 140];
-  return { pos, X, XSF, XF };
+  return { pos, X, XSF, XF, pageW: 297, pageH: 210, yWlabel: 21, yWcol: 25.4, yLlabel: 119.6, yLcol: 125.2, yFlabel: 83, note: [198, 21, 91, 59], format: [196, 158, 44, 28], podium: [245, 166], podiumLabel: [244, 182.5] };
 })();
-const BW = (m) => (m >= 27 ? 45 : W);
-const TITLES = { 27: "M27 · ½", 28: "M28 · ½", 30: "M30 · FINALE", 29: "M29 · 3e pl." };
+function wRoundsOf(spec) {
+  const out = [];
+  for (let r = 1; spec.W && spec.W[r]; r++) out.push(spec.W[r]);
+  return out;
+}
+function layoutFor(spec) {
+  if (spec.size === 16) return LAYOUT16;
+  const colW = 46, pitchW = spec.size === 32 ? 8.6 : 14, pitchL = spec.size === 32 ? 13.2 : 22;
+  const y0 = 29, pos = {}, X = [];
+  const wr = wRoundsOf(spec);
+  const nCols = Math.max(wr.length, spec.lGroups.length) + 2;
+  for (let i = 0; i < nCols; i++) X[i] = 10 + i * colW;
+  wr[0].forEach((m, i) => (pos[m] = [X[0], y0 + i * pitchW]));
+  for (let r = 1; r < wr.length; r++) {
+    wr[r].forEach((m, i) => {
+      const a = wr[r - 1][2 * i], b = wr[r - 1][2 * i + 1];
+      pos[m] = [X[r], (pos[a][1] + pos[b][1]) / 2];
+    });
+  }
+  const lastW = wr[wr.length - 1];
+  const yL0 = Math.max(...lastW.map((m) => pos[m][1])) + BH + 20;
+  spec.lGroups.forEach((grp, gi) => {
+    const prev = spec.lGroups[gi - 1];
+    if (gi === 0) grp.forEach((m, i) => (pos[m] = [X[gi], yL0 + i * pitchL]));
+    else if (prev && grp.length === prev.length) grp.forEach((m, i) => (pos[m] = [X[gi], pos[prev[i]][1]]));
+    else grp.forEach((m, i) => {
+      const a = prev[2 * i], b = prev[2 * i + 1];
+      pos[m] = [X[gi], (pos[a][1] + pos[b][1]) / 2];
+    });
+  });
+  const XSF = X[Math.max(wr.length, spec.lGroups.length)];
+  const XF = XSF + colW;
+  const midY = (pos[lastW[0]][1] + pos[spec.lGroups[spec.lGroups.length - 1][0]][1]) / 2;
+  const [d1, d2] = spec.demi;
+  pos[d1] = [XSF, midY - 18];
+  pos[d2] = [XSF, midY + 18];
+  pos[spec.finale] = [XF + 3, midY - 10];
+  pos[spec.third] = [XF + 3, midY + 32];
+  const maxY = Math.max(...Object.values(pos).map((p) => p[1])) + BH + 24;
+  const pageW = Math.max(297, XF + 60);
+  const pageH = Math.max(210, maxY + 16);
+  return { pos, X, XSF, XF, pageW, pageH, yWlabel: 21, yWcol: 25.4, yLlabel: yL0 - 10, yLcol: yL0 - 5.5, yFlabel: midY - 25, note: [XSF, 8, 90, 36], format: [XSF, pageH - 48, 44, 28], podium: [XF + 2, pageH - 44], podiumLabel: [XF + 1, pageH - 27.5] };
+}
+const boxW = (m, spec) => (spec.demi.includes(m) || m === spec.finale || m === spec.third ? 45 : W);
 function seedOf(tid) { const i = (doc.bracket.seeds || []).indexOf(tid); return i >= 0 ? i + 1 : null; }
 function teamLabel(tid) { const s = seedOf(tid); return `${s ? `<b>TS${s}</b> ` : ""}${esc(C.shortName(doc, tid))}`; }
 function srcLabel(br, slot) {
@@ -439,24 +614,25 @@ function srcLabel(br, slot) {
   if (k === "L" && (r.status === "bye" || r.status === "void")) return ["bye", "exempt"];
   return ["ph", (k === "W" ? "Vainq. " : "Perd. ") + "M" + v];
 }
-function dests(m) {
-  const [w, l] = C.dest(m);
-  if (m === 30) return "V = 1<sup>er</sup> · P = 2<sup>e</sup>";
-  if (m === 29) return "V = 3<sup>e</sup>";
-  return `V→M${w} · ${C.LB.has(m) ? "P éliminé" : "P→M" + l}`;
+function dests(m, spec) {
+  const [w, l] = C.dest(m, spec.G);
+  if (m === spec.finale) return "V = 1<sup>er</sup> · P = 2<sup>e</sup>";
+  if (m === spec.third) return "V = 3<sup>e</sup>";
+  return `V→M${w} · ${spec.LB.has(m) ? "P éliminé" : "P→M" + l}`;
 }
-function bracketBox(br, m, interactive) {
-  const [x, y] = POS.pos[m], w = BW(m), r = br.res[m], info = (doc.bracket.info || {})[m] || {};
+function bracketBox(br, m, interactive, spec, lay) {
+  const [x, y] = lay.pos[m], w = boxW(m, spec), r = br.res[m], info = (doc.bracket.info || {})[m] || {};
   const st = `left:calc(${x}*var(--u));top:calc(${y}*var(--u));width:calc(${w}*var(--u));height:calc(${BH}*var(--u))`;
   const isBye = r.status === "bye" || r.status === "void" || r.status === "waiting-bye";
   if (isBye) {
-    const a = srcLabel(br, C.G[m][0]), b = srcLabel(br, C.G[m][1]);
+    const a = srcLabel(br, spec.G[m][0]), b = srcLabel(br, spec.G[m][1]);
     const adv = a[0] !== "bye" ? a : b;
-    const [wd] = C.dest(m);
+    const [wd] = C.dest(m, spec.G);
+    const r1 = wRoundsOf(spec)[0] || [];
     return `<div class="bx bye" style="${st}"><div class="bh"><span class="mn">M${m}</span><span class="dd">pas de match</span></div>
-      <div class="byet">${r.status === "void" ? "—" : adv[1]}<br><span class="ex">${m < 9 ? "exempt → directement au" : "qualifié(e) d'office →"} M${wd}</span></div></div>`;
+      <div class="byet">${r.status === "void" ? "—" : adv[1]}<br><span class="ex">${r1.includes(m) ? "exempt → directement au" : "qualifié(e) d'office →"} M${wd}</span></div></div>`;
   }
-  const sides = C.G[m].map((slot, k) => {
+  const sides = spec.G[m].map((slot, k) => {
     const [t, lab, tid] = srcLabel(br, slot);
     const won = r.status === "done" && r.winner === tid, lost = r.status === "done" && r.loser === tid;
     const sets = r.status === "done" ? (r.s || []) : [];
@@ -466,69 +642,98 @@ function bracketBox(br, m, interactive) {
   const when = [info.time, info.court].filter(Boolean).map(esc).join(" · ");
   const click = interactive && (r.status === "ready" || r.status === "done");
   return `<div class="bx ${r.status} ${click ? "click" : ""}" style="${st}" ${click ? `data-act="bm" data-v="${m}" role="button" tabindex="0" aria-label="Saisir le résultat du match ${m}"` : ""}>
-    <div class="bh"><span class="mn">${TITLES[m] || "M" + m}</span>${when ? `<span class="tt">${when}</span>` : ""}<span class="dd">${dests(m)}</span></div>${sides}</div>`;
+    <div class="bh"><span class="mn">${spec.titles[m] || "M" + m}</span>${when ? `<span class="tt">${when}</span>` : ""}<span class="dd">${dests(m, spec)}</span></div>${sides}</div>`;
 }
-function bracketSVG(br) {
-  const { pos } = POS, color = "var(--c)";
+function bracketSVG(br, spec, lay) {
+  const { pos } = lay, color = "var(--c)";
   const yrow = (m, k) => pos[m][1] + HH + RH * (k + 0.5);
   const lines = [];
-  for (const [mS, [a, b]] of Object.entries(C.G)) {
+  for (const [mS, [a, b]] of Object.entries(spec.G)) {
     const m = +mS;
     [a, b].forEach((s, k) => {
       if (s[0] !== "W") return;
-      const src = s[1], x1 = pos[src][0] + BW(src), y1 = pos[src][1] + BH / 2, x2 = pos[m][0], y2 = yrow(m, k);
-      const xm = x2 - x1 > 12 ? (m !== 28 ? x2 - 3 : x2 - 5.5) : (x1 + x2) / 2;
+      const src = s[1], x1 = pos[src][0] + boxW(src, spec), y1 = pos[src][1] + BH / 2, x2 = pos[m][0], y2 = yrow(m, k);
+      const xm = x2 - x1 > 12 ? (m !== spec.demi[1] ? x2 - 3 : x2 - 5.5) : (x1 + x2) / 2;
       const dashed = br.res[src].status === "bye" || br.res[src].status === "void" || br.res[src].status === "waiting-bye";
       lines.push(`<polyline points="${x1.toFixed(2)},${y1.toFixed(2)} ${xm.toFixed(2)},${y1.toFixed(2)} ${xm.toFixed(2)},${y2.toFixed(2)} ${x2.toFixed(2)},${y2.toFixed(2)}" fill="none" stroke="${color}" stroke-width="0.35"${dashed ? ' stroke-dasharray="1,0.8"' : ""}/>`);
     });
   }
-  return `<svg class="ln" viewBox="0 0 297 210" preserveAspectRatio="none">${lines.join("")}</svg>`;
+  return `<svg class="ln" viewBox="0 0 ${lay.pageW} ${lay.pageH}" preserveAspectRatio="none">${lines.join("")}</svg>`;
 }
 function bracketSheet(interactive) {
-  const br = C.resolveBracket(doc), { X, XSF, XF } = POS;
+  const spec = C.specOf(doc), lay = layoutFor(spec), br = C.resolveBracket(doc);
+  const { X, XSF, XF, pageW, pageH } = lay;
+  const size = spec.size;
   const seeds = (doc.bracket.seeds || []).map((t, i) => (t && doc.teams[t] ? `TS${i + 1} ${esc(C.shortName(doc, t))}` : null)).filter(Boolean);
   const n = seeds.length;
-  const byesR1 = [1, 2, 3, 4, 5, 6, 7, 8].filter((m) => br.res[m].status !== "ready" && br.res[m].status !== "done").length;
-  const real = C.ORDER.filter((m) => ["ready", "done", "pending"].includes(br.res[m].status)).length;
-  const absent = []; for (let s = 1; s <= 16; s++) if (!(doc.bracket.seeds || [])[s - 1]) absent.push(s);
+  const wr1 = wRoundsOf(spec)[0] || [];
+  const byesR1 = wr1.filter((m) => br.res[m].status !== "ready" && br.res[m].status !== "done").length;
+  const real = spec.ORDER.filter((m) => ["ready", "done", "pending"].includes(br.res[m].status)).length;
+  const absent = []; for (let s = 1; s <= size; s++) if (!(doc.bracket.seeds || [])[s - 1]) absent.push(s);
   const nm = (m, k) => { const r = br.res[m]; const t = k === "w" ? r.winner : r.loser; return r.status === "done" && t ? esc(C.shortName(doc, t)) : ""; };
   const col = (x, y, t) => `<div class="col" style="left:calc(${x}*var(--u));top:calc(${y}*var(--u))">${t}</div>`;
   const sec = (x, y, t) => `<div class="sec" style="left:calc(${x}*var(--u));top:calc(${y}*var(--u))">${t}</div>`;
   const cat = doc.meta.category, cc = catClass(cat);
-  return `<div class="de16 ${cc}" data-keep-scroll="de16">
-    <div class="hdr" style="left:calc(8*var(--u));right:calc(8*var(--u));top:calc(6*var(--u));height:calc(13*var(--u))"><div class="dbadge">LMVB</div><div class="htxt"><div class="h1">Tableau 16 double élimination — ${esc(doc.meta.name)} (${n} équipes${byesR1 ? `, ${byesR1} exemptée${byesR1 > 1 ? "s" : ""}` : ""})</div>
+  const wLabs = wr1.map((_, i) => null) && wRoundsOf(spec).map((grp, i) => {
+    const st = (C.specOf(doc).STAGE[grp[0]] || "").replace(/^TG · /, "");
+    return st || `${i + 1}e tour`;
+  });
+  const lLabs = spec.lGroups.map((grp) => (spec.STAGE[grp[0]] || "").replace(/^TP · /, "TP "));
+  const [nx, ny, nw, nh] = lay.note, [fx, fy, fw, fh] = lay.format, [px, py] = lay.podium, [lx, ly] = lay.podiumLabel;
+  return `<div class="de16 ${cc}" data-keep-scroll="de16" style="--pw:${pageW};--ph:${pageH}">
+    <div class="hdr" style="left:calc(8*var(--u));right:calc(8*var(--u));top:calc(6*var(--u));height:calc(13*var(--u))"><div class="dbadge">LMVB</div><div class="htxt"><div class="h1">Tableau ${size} double élimination — ${esc(doc.meta.name)} (${n} équipes${byesR1 ? `, ${byesR1} exemptée${byesR1 > 1 ? "s" : ""}` : ""})</div>
       <div class="h2"><b>${esc(fmtDate(doc.meta.date))}</b>${doc.meta.place ? " · " + esc(doc.meta.place) : ""}</div></div>
       <div class="hright"><div class="sexe">Tournoi ${esc(cat.toLowerCase())}</div><div class="phase">${real} matchs</div></div></div>
-    ${sec(10, 21, "TABLEAU GAGNANT · 0 défaite")}
-    ${["1er tour · 8es de finale", "2e tour", "3e tour"].map((t, i) => col(X[i] + 1, 25.4, t)).join("")}
-    ${sec(10, 119.6, "TABLEAU PERDANT · 1 défaite (2e défaite = éliminé)")}
-    ${["TP 1er tour", "TP 2e tour", "TP 3e tour", "TP 4e tour"].map((t, i) => col(X[i] + 1, 125.2, t)).join("")}
-    ${sec(XSF, 83, "PHASES FINALES · élimination directe")}
-    ${bracketSVG(br)}
-    ${C.ORDER.map((m) => bracketBox(br, m, interactive)).join("")}
-    <div class="note" style="left:calc(198*var(--u));top:calc(21*var(--u));width:calc(91*var(--u));height:calc(59*var(--u))"><h4>Lecture du tableau</h4>
-      <b>${n} équipes</b> sur un tableau de 16${absent.length ? ` : TS${absent[0]}${absent.length > 1 ? ` à TS${absent[absent.length - 1]}` : ""} absentes, donc <b>${byesR1} exemptée${byesR1 > 1 ? "s" : ""} au 1er tour</b>` : ""}.
-      <b>${real} matchs réels</b>.<br><b>Renvois :</b> « V→M13 » = le vainqueur va au M13 ; « P→M17 » = le perdant descend dans le tableau perdant au M17.
-      Au tableau perdant, une 2e défaite élimine. À 4 équipes, <b>demi-finales croisées</b> puis finale et match pour la 3e place.<br>
+    ${sec(10, lay.yWlabel, "TABLEAU GAGNANT · 0 défaite")}
+    ${wLabs.map((t, i) => col(X[i] + 1, lay.yWcol, t)).join("")}
+    ${sec(10, lay.yLlabel, "TABLEAU PERDANT · 1 défaite (2e défaite = éliminé)")}
+    ${lLabs.map((t, i) => col(X[i] + 1, lay.yLcol, t)).join("")}
+    ${sec(XSF, lay.yFlabel, "PHASES FINALES · élimination directe")}
+    ${bracketSVG(br, spec, lay)}
+    ${spec.ORDER.map((m) => bracketBox(br, m, interactive, spec, lay)).join("")}
+    <div class="note" style="left:calc(${nx}*var(--u));top:calc(${ny}*var(--u));width:calc(${nw}*var(--u));height:calc(${nh}*var(--u))"><h4>Lecture du tableau</h4>
+      <b>${n} équipes</b> sur un tableau de ${size}${absent.length ? ` : TS${absent[0]}${absent.length > 1 ? ` à TS${absent[absent.length - 1]}` : ""} absentes, donc <b>${byesR1} exemptée${byesR1 > 1 ? "s" : ""} au 1er tour</b>` : ""}.
+      <b>${real} matchs réels</b>. À 4 équipes, <b>demi-finales croisées</b> puis finale et match pour la 3e place.<br>
       <b>Têtes de série :</b> ${seeds.join(" · ") || "à remplir"}.</div>
-    <div class="note" style="left:calc(${XSF}*var(--u));top:calc(158*var(--u));width:calc(44*var(--u));height:calc(28*var(--u))"><h4>Format</h4>${doc.meta.sets == 3 ? "2 sets gagnants de 21 pts, 3e set en 15 pts." : "1 set de 21 points."} Arbitrage : l'équipe qui vient de perdre sur le terrain, ou une équipe éliminée.</div>
-    <div class="pod" style="left:calc(${XF + 2}*var(--u));top:calc(166*var(--u))"><div style="height:calc(10*var(--u))">2<span>${nm(30, "l")}</span></div><div style="height:calc(14*var(--u))">1<span>${nm(30, "w")}</span></div><div style="height:calc(7*var(--u))">3<span>${nm(29, "w")}</span></div></div>
-    <div class="col" style="left:calc(${XF + 1}*var(--u));top:calc(182.5*var(--u));text-transform:none">Podium</div>
-    <div class="foot" style="left:calc(8*var(--u));right:calc(8*var(--u));bottom:calc(4*var(--u))"><span>LMVB · Tableau 16 double élimination (formule FFvolley) · ${esc(cat)}</span><span>${esc(doc.meta.name)}</span></div>
+    <div class="note" style="left:calc(${fx}*var(--u));top:calc(${fy}*var(--u));width:calc(${fw}*var(--u));height:calc(${fh}*var(--u))"><h4>Format</h4>${doc.meta.sets == 3 ? "2 sets gagnants de 21 pts, 3e set en 15 pts." : "1 set de 21 points."} Arbitrage : l'équipe qui vient de perdre sur le terrain, ou une équipe éliminée.</div>
+    <div class="pod" style="left:calc(${px}*var(--u));top:calc(${py}*var(--u))"><div style="height:calc(10*var(--u))">2<span>${nm(spec.finale, "l")}</span></div><div style="height:calc(14*var(--u))">1<span>${nm(spec.finale, "w")}</span></div><div style="height:calc(7*var(--u))">3<span>${nm(spec.third, "w")}</span></div></div>
+    <div class="col" style="left:calc(${lx}*var(--u));top:calc(${ly}*var(--u));text-transform:none">Podium</div>
+    <div class="foot" style="left:calc(8*var(--u));right:calc(8*var(--u));bottom:calc(4*var(--u))"><span>LMVB · Tableau ${size} double élimination${size === 16 ? " (formule FFvolley)" : ""} · ${esc(cat)}</span><span>${esc(doc.meta.name)}</span></div>
   </div>`;
 }
 function tabBracket() {
   const teams = C.teamsOf(doc), seeds = doc.bracket.seeds || [];
   const used = new Set(seeds.filter(Boolean));
-  const seedEditor = readOnly ? "" : `<div class="card"><details ${seeds.filter(Boolean).length ? "" : "open"}><summary>Têtes de série (TS1 à TS16)</summary>
-    <p class="muted small">Remplis automatiquement depuis les poules (tous les 1ers, puis tous les 2es…), puis ajuste à la main si besoin. Les places vides deviennent des exempts, comme sur le modèle.</p>
+  const nAuto = C.pairsOf(doc).length || teams.length;
+  const nTeams = C.nTeamsOf(doc);
+  const size = C.sizeOf(doc);
+  const autoSize = C.autoSizeFor(nTeams || 16);
+  const manualN = doc.bracket.nTeams != null && doc.bracket.nTeams > 0;
+  const manualS = doc.bracket.size === 8 || doc.bracket.size === 16 || doc.bracket.size === 32;
+  const seedEditor = readOnly ? "" : `<div class="card"><h2>Taille du tableau</h2>
+    <p class="muted small">${nAuto ? `${nAuto} paire${nAuto > 1 ? "s" : ""} inscrite${nAuto > 1 ? "s" : ""}` : "Aucune paire inscrite pour l'instant"}. Le nombre d'équipes suit automatiquement les inscriptions, et la taille du tableau s'ajuste (8, 16 ou 32). Tu peux forcer l'un ou l'autre ci-dessous.</p>
+    <div class="two"><div><label class="f">Nombre d'équipes</label>
+      <input class="num" type="number" min="2" max="32" data-ch="nteams" value="${esc(nTeams || "")}" placeholder="${nAuto || ""}">
+      <p class="muted small">${manualN ? `Valeur forcée (le compteur d'inscriptions est à ${nAuto}).` : "Défini automatiquement d'après les inscriptions."}</p>
+    </div><div><label class="f">Taille du tableau</label>
+      <select data-ch="bsize">
+        <option value="auto" ${manualS ? "" : "selected"}>Automatique (${autoSize})</option>
+        <option value="8" ${doc.bracket.size === 8 ? "selected" : ""}>8 équipes</option>
+        <option value="16" ${doc.bracket.size === 16 ? "selected" : ""}>16 équipes (modèle Louis, M1–M30)</option>
+        <option value="32" ${doc.bracket.size === 32 ? "selected" : ""}>32 équipes</option>
+      </select>
+    </div></div>
+    ${manualN || manualS ? `<div class="row mt"><button class="b sm sec" data-act="bracket-auto">Revenir à l'automatique</button></div>` : ""}
+    <details ${seeds.filter(Boolean).length ? "" : "open"} class="mt"><summary>Têtes de série (TS1 à TS${size})</summary>
+    <p class="muted small">Remplis depuis les poules (tous les 1ers, puis tous les 2es…), depuis l'ordre des inscriptions, ou à la main. Les places vides deviennent des exempts.</p>
     <div class="row">${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedpools", "Remplir depuis les poules", "Les résultats du tableau seront à ressaisir. Confirmer ?")}
-      ${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedorder", "Remplir depuis l'ordre des équipes", "Confirmer ?")}</div>
-    ${teams.length > 16 ? `<p class="warn">${teams.length} équipes : le tableau a 16 places, seules les 16 premières têtes de série y entrent.</p>` : ""}
-    <div class="seedgrid">${Array.from({ length: 16 }, (_, i) => `<label><b>TS${i + 1}</b></label>${comboHTML({ dataCh: "seed", attrs: `data-i="${i}"`, value: seeds[i] || "", blank: "— exempt —", placeholder: "Rechercher une équipe…", options: teams.map((t) => ({ value: t.id, label: t.name, search: t.name, disabled: used.has(t.id) && seeds[i] !== t.id })) })}`).join("")}</div>
+      ${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedorder", "Remplir depuis l'ordre des équipes", "Confirmer ?")}
+      ${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedinsc", "Remplir depuis les inscriptions", "Confirmer ?")}</div>
+    ${teams.length > size ? `<p class="warn">${teams.length} équipes : le tableau a ${size} places, seules les ${size} premières têtes de série y entrent.</p>` : ""}
+    <div class="seedgrid">${Array.from({ length: size }, (_, i) => `<label><b>TS${i + 1}</b></label>${comboHTML({ dataCh: "seed", attrs: `data-i="${i}"`, value: seeds[i] || "", blank: "— exempt —", placeholder: "Rechercher une équipe…", options: teams.map((t) => ({ value: t.id, label: t.name, search: t.name, disabled: used.has(t.id) && seeds[i] !== t.id })) })}`).join("")}</div>
   </details></div>`;
   return `${seedEditor}
-  <div class="card"><div class="row"><h2 class="grow">Tableau double élimination</h2>
+  <div class="card"><div class="row"><h2 class="grow">Tableau double élimination · ${size} places</h2>
     <button class="icon" data-act="zoom" data-v="-1" aria-label="Réduire">−</button><button class="icon" data-act="zoom" data-v="1" aria-label="Agrandir">+</button></div>
     ${readOnly ? "" : `<p class="muted small">Touche un match encadré en bleu pour saisir le score : le vainqueur avance et le perdant descend dans la bonne case du tableau perdant.</p>`}
     <div class="bracket-scroll" data-keep-scroll="bscroll" style="--u:${(4.6 * ui.zoom).toFixed(2)}px">${bracketSheet(!readOnly)}</div>
@@ -538,21 +743,21 @@ function armBtnIf(cond, key, label, armedLabel) {
   return cond ? armBtn(key, label, armedLabel, "sec") : `<button class="b sm sec" data-act="${key}">${label}</button>`;
 }
 function openMatchSheet(m) {
-  const br = C.resolveBracket(doc), r = br.res[m];
+  const br = C.resolveBracket(doc), r = br.res[m], spec = br.spec;
   if (!(r.status === "ready" || r.status === "done")) return;
   const res = (doc.bracket.results || {})[m];
   const sets = res && res.a === r.a && res.b === r.b ? res.s : null;
   const ff = res && res.a === r.a && res.b === r.b ? res.forfeit : "";
   const info = (doc.bracket.info || {})[m] || {};
-  const [w, l] = C.dest(m);
+  const [w, l] = C.dest(m, spec.G);
   const rows = doc.meta.sets == 3 ? 3 : 1;
   let setRows = "";
   for (let i = 0; i < rows; i++) {
     const s = (sets && sets[i]) || ["", ""];
     setRows += `<div class="setrow"><span class="l">Set ${i + 1}${i === 2 ? " (15 pts)" : ""}</span><input class="num" type="number" inputmode="numeric" id="bs-${i}-0" value="${esc(s[0])}" aria-label="Set ${i + 1} ${esc(C.shortName(doc, r.a))}"><span>-</span><input class="num" type="number" inputmode="numeric" id="bs-${i}-1" value="${esc(s[1])}" aria-label="Set ${i + 1} ${esc(C.shortName(doc, r.b))}"></div>`;
   }
-  $sheet.innerHTML = `<div class="sheet-in"><div class="row"><h2 class="grow">M${m} · ${esc(C.STAGE[m])}</h2><button class="icon" data-act="sheet-close" aria-label="Fermer">✕</button></div>
-    <p class="muted small">Vainqueur → ${w ? "M" + w : m === 30 ? "1re place" : "3e place"} · Perdant → ${m === 30 ? "2e place" : m === 29 ? "4e place" : C.LB.has(m) ? "éliminé" : "M" + l}</p>
+  $sheet.innerHTML = `<div class="sheet-in"><div class="row"><h2 class="grow">M${m} · ${esc(spec.STAGE[m])}</h2><button class="icon" data-act="sheet-close" aria-label="Fermer">✕</button></div>
+    <p class="muted small">Vainqueur → ${w ? "M" + w : m === spec.finale ? "1re place" : "3e place"} · Perdant → ${m === spec.finale ? "2e place" : m === spec.third ? "4e place" : spec.LB.has(m) ? "éliminé" : "M" + l}</p>
     <div class="vs"><b>A</b> ${esc(C.teamName(doc, r.a))}<br><b>B</b> ${esc(C.teamName(doc, r.b))}</div>
     <div class="setrow head"><span class="l"></span><span class="hh">A</span><span></span><span class="hh">B</span></div>
     ${setRows}
@@ -594,7 +799,7 @@ function tabRanking() {
   const inBracket = fr.rows.filter((r) => (doc.bracket.seeds || []).includes(r.id));
   return `<div class="cols2">
   <div class="card wide"><h2>${fr.complete ? "Classement final" : "Classement provisoire"}</h2>
-    <p class="muted small">${fr.complete ? "Places 1 à 4 d'après les finales, puis selon le tour d'élimination du tableau perdant. " : "Le classement devient définitif quand la finale (M30) est jouée. "}Toutes les rencontres comptent (poules et tableau). Ratio = points marqués ÷ points encaissés (∞ si aucun point encaissé).</p>
+    <p class="muted small">${fr.complete ? "Places 1 à 4 d'après les finales, puis selon le tour d'élimination du tableau perdant. " : "Le classement devient définitif quand la finale est jouée. "}Toutes les rencontres comptent (poules et tableau). Ratio = points marqués ÷ points encaissés (∞ si aucun point encaissé).</p>
     ${finalTable(fr)}</div>
   <div class="card"><h2>Statistiques</h2>${statsBlock(fr)}</div>
   ${inBracket.length ? `<div class="card"><h2>Parcours dans le tableau</h2><ul class="list paths">${inBracket.map((r) => `<li><div><b>${esc(r.name)}</b><br><span class="muted small">${pathText(fr.br, r.id) || "pas encore joué"}</span></div></li>`).join("")}</ul></div>` : ""}
@@ -668,7 +873,11 @@ function renderPrint() {
   const what = ui.print, pools = C.poolsOf(doc);
   let pages = "";
   if (what === "pools" || what === "all") pages += pools.map((p, i) => poolSheet(p, i + 1)).join("") || `<section class="page portrait"><p>Aucune poule.</p></section>`;
-  if (what === "bracket" || what === "all") pages += `<section class="page landscape" style="--u:1mm">${bracketSheet(false)}</section>`;
+  if (what === "bracket" || what === "all") {
+    const lay = layoutFor(C.specOf(doc));
+    const u = Math.min(297 / lay.pageW, 210 / lay.pageH);
+    pages += `<section class="page landscape" style="--u:${u}mm">${bracketSheet(false)}</section>`;
+  }
   if (what === "ranking" || what === "all") pages += rankingSheet();
   return `<div class="printbar no-print wrap"><button class="b sec" data-act="print-close">‹ Retour</button><button class="b" data-act="print-now">Imprimer / PDF</button><span class="muted small">Dans la fenêtre d'impression, choisis « Enregistrer au format PDF ».</span></div><div class="pages">${pages}</div>`;
 }
@@ -699,7 +908,12 @@ const actions = {
   "team-down": (_, el) => swapOrder(C.teamsOf(doc), el.dataset.id, 1, "order"),
   "team-del": (_, el) => { ui.armed = null; doArmed("delteam:" + el.dataset.id); },
   "player-del": (_, el) => { ui.armed = null; doArmed("delplayer:" + el.dataset.id); },
-  "pair-del": (_, el) => { ui.armed = null; doArmed("delpair:" + el.dataset.id); },
+  "inspair-del": (_, el) => { ui.armed = null; doArmed("delinspair:" + el.dataset.id); },
+  "pair-edit": (_, el) => { ui.editPair = el.dataset.id; render(); },
+  "pair-cancel": () => { ui.editPair = null; render(); },
+  "bracket-auto": () => commit((d) => { d.bracket.nTeams = null; d.bracket.size = null; }),
+  "reuse-pairs": () => doArmed("reuse-pairs"),
+  seedinsc: () => doArmed("seedinsc"),
   genpools: () => doArmed("genpools"),
   "pt-up": (_, el) => { const t = doc.teams[el.dataset.id]; swapOrder(C.poolTeams(doc, t.poolId), el.dataset.id, -1, "poolOrder"); },
   "pt-remove": (_, el) => commit((d) => { const t = d.teams[el.dataset.id]; const pid = t.poolId; delete t.poolId; for (const [id, m] of Object.entries(d.matches)) if (m.poolId === pid && (m.a === t.id || m.b === t.id)) delete d.matches[id]; }),
@@ -752,11 +966,34 @@ function doArmed(key) {
   if (k === "delplayer") {
     const db = annuaire.load();
     delete db.players[id];
-    for (const [pid, b] of Object.entries(db.pairs)) if (b.a === id || b.b === id) delete db.pairs[pid];
     db.userTouched = true; annuaire.save(db); return render();
   }
-  if (k === "delpair") { const db = annuaire.load(); delete db.pairs[id]; db.userTouched = true; annuaire.save(db); return render(); }
-  if (k === "delteam") return commit((d) => { delete d.teams[id]; for (const [mid, m] of Object.entries(d.matches)) if (m.a === id || m.b === id) delete d.matches[mid]; d.bracket.seeds = (d.bracket.seeds || []).map((s) => (s === id ? null : s)); });
+  if (k === "delinspair") return commit((d) => { deleteInscription(d, id); ui.editPair = null; });
+  if (k === "reuse-pairs") {
+    const src = lastTournamentWithPairs(doc.id, doc.meta.category);
+    if (!src) return toast("Aucun tournoi précédent avec des paires");
+    return commit((d) => {
+      Object.keys(d.pairs || {}).forEach((pid) => deleteInscription(d, pid));
+      const db = annuaire.load();
+      let n = 0;
+      C.pairsOf(src).forEach((p) => {
+        if (p.a && p.b && db.players[p.a] && db.players[p.b]) {
+          const err = addInscription(d, p.a, p.b, p.name);
+          if (!err) n++;
+        }
+      });
+      toast(n ? `${n} paire${n > 1 ? "s" : ""} reprise${n > 1 ? "s" : ""}` : "Aucune paire n'a pu être reprise");
+    });
+  }
+  if (k === "delteam") return commit((d) => {
+    const t = d.teams[id];
+    if (t && t.pairId) deleteInscription(d, t.pairId);
+    else {
+      delete d.teams[id];
+      for (const [mid, m] of Object.entries(d.matches)) if (m.a === id || m.b === id) delete d.matches[mid];
+      d.bracket.seeds = (d.bracket.seeds || []).map((s) => (s === id ? null : s));
+    }
+  });
   if (k === "delpool") return commit((d) => { delete d.pools[id]; for (const t of Object.values(d.teams)) if (t.poolId === id) delete t.poolId; for (const [mid, m] of Object.entries(d.matches)) if (m.poolId === id) delete d.matches[mid]; });
   if (k === "regen") return commit((d) => regenPoolMatches(d, id));
   if (k === "genpools") {
@@ -769,8 +1006,9 @@ function doArmed(key) {
       ui.tab = "poules"; history.replaceState(null, "", `#/t/${d.id}/poules`);
     });
   }
-  if (k === "seedpools") return commit((d) => { const o = C.crossPoolOrder(d); d.bracket.seeds = Array.from({ length: 16 }, (_, i) => o[i] || null); d.bracket.results = {}; });
-  if (k === "seedorder") return commit((d) => { const o = C.teamsOf(d).map((t) => t.id); d.bracket.seeds = Array.from({ length: 16 }, (_, i) => o[i] || null); d.bracket.results = {}; });
+  if (k === "seedpools") return commit((d) => { const o = C.crossPoolOrder(d), size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => o[i] || null); d.bracket.results = {}; });
+  if (k === "seedorder") return commit((d) => { const o = C.teamsOf(d).map((t) => t.id), size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => o[i] || null); d.bracket.results = {}; });
+  if (k === "seedinsc") return commit((d) => { const o = C.pairsOf(d).map((p) => p.teamId).filter((id) => d.teams[id]); const size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => o[i] || null); d.bracket.results = {}; });
   render();
 }
 
@@ -792,7 +1030,7 @@ document.addEventListener("submit", (e) => {
     if (!data.category || !data.sets || !data.name.trim()) return toast("Indique le nom, la catégorie et le format");
     const d = C.emptyDoc(C.uid("x"));
     Object.assign(d.meta, { name: data.name.trim(), category: data.category, date: data.date, place: (data.place || "").trim(), sets: +data.sets });
-    store.save(d); location.hash = `#/t/${d.id}/equipes`;
+    store.save(d); location.hash = `#/t/${d.id}/inscriptions`;
   } else if (f.dataset.form === "addteam") { addTeams([data.name]); setTimeout(() => document.querySelector('form[data-form="addteam"] input')?.focus(), 0); }
   else if (f.dataset.form === "bulk") addTeams(String(data.list).split(/\r?\n/));
   else if (f.dataset.form === "addpool") commit((d) => { const pid = C.uid("p"); d.pools[pid] = { name: data.name.trim(), court: (data.court || "").trim(), order: nextOrder(d.pools) }; });
@@ -803,12 +1041,14 @@ document.addEventListener("submit", (e) => {
     const id = C.uid("p");
     db.players[id] = { id, nom, prenom, category: f.dataset.cat, flag: "" };
     db.userTouched = true; annuaire.save(db); render();
-  } else if (f.dataset.form === "addpair") {
-    if (!data.a || !data.b || data.a === data.b) return toast("Choisis deux personnes différentes");
-    const db = annuaire.load();
-    const id = C.uid("b");
-    db.pairs[id] = { id, a: data.a, b: data.b, short: (data.short || "").trim(), category: f.dataset.cat, flag: "" };
-    db.userTouched = true; annuaire.save(db); render();
+  } else if (f.dataset.form === "addinsc") {
+    let err = null;
+    commit((d) => {
+      err = data.id ? updateInscription(d, data.id, data.a, data.b, data.name) : addInscription(d, data.a, data.b, data.name);
+    }, { silent: true });
+    if (err) return toast(err);
+    ui.editPair = null;
+    render();
   }
 });
 function readSets(kind, id) {
@@ -821,21 +1061,27 @@ function readSets(kind, id) {
 document.addEventListener("change", (e) => {
   const el = e.target, ch = el.dataset?.ch; if (!ch) return;
   const id = el.dataset.id;
-  if (ch === "add-pair") {
-    const db = annuaire.load(), b = db.pairs[el.value];
-    if (!b) return;
-    const name = pairLabel(db, b);
-    if (C.teamsOf(doc).some((t) => t.pairId === b.id || t.name === name)) return toast("Ce binôme est déjà dans le tournoi");
-    commit((d) => { d.teams[C.uid("t")] = { name, order: nextOrder(d.teams), pairId: b.id }; });
-    return;
-  }
   if (ch === "import") {
     const file = el.files[0]; if (!file) return;
-    file.text().then((t) => { const d = JSON.parse(t); if (!d || !d.meta || !d.teams) throw new Error(); if (!d.id) d.id = C.uid("x"); if (store.load(d.id)) d.id = C.uid("x"); store.save(d); location.hash = `#/t/${d.id}/equipes`; }).catch(() => toast("Fichier non reconnu"));
+    file.text().then((t) => { const d = JSON.parse(t); if (!d || !d.meta || !d.teams) throw new Error(); if (!d.id) d.id = C.uid("x"); if (store.load(d.id)) d.id = C.uid("x"); store.save(d); location.hash = `#/t/${d.id}/inscriptions`; }).catch(() => toast("Fichier non reconnu"));
     return;
   }
   if (ch === "meta") return commit((d) => { d.meta[el.dataset.k] = el.dataset.k === "sets" ? +el.value : el.value; });
-  if (ch === "team-name") return commit((d) => { if (el.value.trim()) d.teams[id].name = el.value.trim().slice(0, 80); });
+  if (ch === "team-name") return commit((d) => {
+    if (!el.value.trim()) return;
+    const name = el.value.trim().slice(0, 80);
+    d.teams[id].name = name;
+    const pid = d.teams[id].pairId;
+    if (pid && d.pairs[pid]) d.pairs[pid].name = name;
+  });
+  if (ch === "nteams") {
+    const v = el.value === "" ? null : Math.max(2, Math.min(32, +el.value || 0));
+    return commit((d) => { d.bracket.nTeams = v; const size = C.sizeOf(d); const cur = d.bracket.seeds || []; d.bracket.seeds = Array.from({ length: size }, (_, i) => cur[i] || null); });
+  }
+  if (ch === "bsize") {
+    const v = el.value === "8" || el.value === "16" || el.value === "32" ? +el.value : null;
+    return commit((d) => { d.bracket.size = v; const size = C.sizeOf(d); const cur = d.bracket.seeds || []; d.bracket.seeds = Array.from({ length: size }, (_, i) => cur[i] || null); });
+  }
   if (ch === "npools") { ui.nPools = Math.max(1, Math.min(12, +el.value || 1)); return render(); }
   if (ch === "courts") { ui.courts = el.value; return; }
   if (ch === "mode") { ui.mode = el.value; return render(); }
@@ -845,7 +1091,7 @@ document.addEventListener("change", (e) => {
   if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); }, { silent: !C.scoreOf(readSets("pm", id), null, doc.meta.sets) });
   if (ch === "pm-time") return commit((d) => { d.matches[id].time = el.value.trim(); }, { silent: true });
   if (ch === "pm-ff") return commit((d) => { d.matches[id].forfeit = el.value || null; });
-  if (ch === "seed") return commit((d) => { d.bracket.seeds = Array.from({ length: 16 }, (_, i) => (d.bracket.seeds || [])[i] || null); d.bracket.seeds[+el.dataset.i] = el.value || null; });
+  if (ch === "seed") return commit((d) => { const size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => (d.bracket.seeds || [])[i] || null); d.bracket.seeds[+el.dataset.i] = el.value || null; });
 });
 
 document.addEventListener("focusin", (e) => {
