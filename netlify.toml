@@ -5,6 +5,7 @@
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
+  included_files = ["docs/**", "classements-data.mjs"]
 
 [[redirects]]
   from = "/live"
@@ -13,5 +14,30 @@
 
 [[redirects]]
   from = "/live/*"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/classement"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/classement/*"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/calendrier"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/reglement"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/orga"
   to = "/index.html"
   status = 200

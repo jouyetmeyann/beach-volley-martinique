@@ -2,6 +2,8 @@
 
 Outil LMVB de gestion de tournois de beach-volley (Martinique) : https://beach-volley-martinique.netlify.app
 
+**v9.** Espace joueurs et joueuses (classements du championnat et des tournois 1, 2 et 3, règlement, calendrier, direct). L'organisateur peut ouvrir ou fermer l'accès public (page de maintenance). Les classements sont repris des documents officiels, sans donnée inventée.
+
 - Un tournoi contient les deux tableaux, masculin et féminin, menés en même temps. Chaque tableau a ses inscriptions, poules, classements, tableau et PDF.
 - Inscriptions par tableau : on compose les paires à partir de l'annuaire (filtré par genre). Une personne ne peut pas être dans deux paires du même tableau.
 - Onglet Modalités : points (15, 21 ou autre), sets gagnants, poules, qualifiés, départages, retraites d'équipe en cours de tournoi — pour le tournoi et pour chaque tableau, même en cours d'étape.
