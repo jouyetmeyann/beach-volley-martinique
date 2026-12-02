@@ -53,7 +53,7 @@ function filterContent(access: Access, asOrganiser: boolean) {
   if (asOrganiser) return raw;
   const classements = raw.classements.filter((c) => access.sections[c.section] !== false);
   const calendar = access.sections.calendrier === false ? [] : raw.calendar;
-  return { season: raw.season, classements, calendar };
+  return { season: raw.season, classements, calendar, calendarNote: raw.calendarNote };
 }
 
 type IndexItem = {
