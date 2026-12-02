@@ -1,2 +1,17 @@
 [build]
-  publish = "."
+  command = "mkdir -p dist && cp index.html app.js core.mjs joueurs-seed.mjs style.css lmvb-logo.svg dist/"
+  publish = "dist"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+[[redirects]]
+  from = "/live"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/live/*"
+  to = "/index.html"
+  status = 200
