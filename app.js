@@ -4,9 +4,10 @@ import { seedDatabase } from "./joueurs-seed.mjs";
 const $app = document.getElementById("app");
 const $sheet = document.getElementById("sheet");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const VER = "v6";
-const PREV = "v5";
+const VER = "v7";
+const PREV_VERS = ["v6", "v5"];
 const IDX = `lmbv:${VER}:index`, KEY = (id) => `lmbv:${VER}:t:${id}`, PDB = `lmbv:${VER}:players`;
+const CODE_KEY = "lmbv:organiser-code";
 const readJson = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 function normalizeDoc(d) {
   if (!d) return d;
@@ -24,14 +25,16 @@ const store = {
       const cur = JSON.parse(localStorage.getItem(IDX));
       if (Array.isArray(cur)) return cur;
     } catch {}
-    const old = readJson(`lmbv:${PREV}:index`);
-    if (Array.isArray(old) && old.length) {
-      old.forEach((t) => {
-        const d = readJson(`lmbv:${PREV}:t:${t.id}`);
-        if (d) localStorage.setItem(KEY(d.id), JSON.stringify(normalizeDoc(d)));
-      });
-      localStorage.setItem(IDX, JSON.stringify(old));
-      return old;
+    for (const prev of PREV_VERS) {
+      const old = readJson(`lmbv:${prev}:index`);
+      if (Array.isArray(old) && old.length) {
+        old.forEach((t) => {
+          const d = readJson(`lmbv:${prev}:t:${t.id}`);
+          if (d) localStorage.setItem(KEY(d.id), JSON.stringify(normalizeDoc(d)));
+        });
+        localStorage.setItem(IDX, JSON.stringify(old));
+        return old;
+      }
     }
     return [];
   },
@@ -68,11 +71,13 @@ const annuaire = {
         }
       }
     } catch {}
-    const old = readJson(`lmbv:${PREV}:players`);
-    if (old && typeof old.players === "object" && Object.keys(old.players).length) {
-      const db = { players: old.players, seededFrom: old.seededFrom, userTouched: old.userTouched, migratedFrom: PREV };
-      this.save(db);
-      return db;
+    for (const prev of PREV_VERS) {
+      const old = readJson(`lmbv:${prev}:players`);
+      if (old && typeof old.players === "object" && Object.keys(old.players).length) {
+        const db = { players: old.players, seededFrom: old.seededFrom, userTouched: old.userTouched, migratedFrom: prev };
+        this.save(db);
+        return db;
+      }
     }
     const db = seedDatabase();
     this.save(db);
@@ -191,12 +196,74 @@ function commit(fn, opts = {}) {
   fn(doc);
   store.save(doc);
   ui.savedAt = Date.now();
+  schedulePush();
   if (!opts.silent) render();
   else updateSaveBadge();
 }
 function toast(msg) {
   const t = document.createElement("div"); t.className = "toast"; t.textContent = msg; document.body.appendChild(t);
   setTimeout(() => t.remove(), 2200);
+}
+
+// ---------------- Direct en ligne (Function + Blobs) ----------------
+const getCode = () => { try { return localStorage.getItem(CODE_KEY) || ""; } catch { return ""; } };
+const setCode = (c) => { try { if (c) localStorage.setItem(CODE_KEY, c.trim()); else localStorage.removeItem(CODE_KEY); } catch {} };
+async function api(path, { method = "GET", body, code } = {}) {
+  const headers = { accept: "application/json" };
+  if (body != null) headers["content-type"] = "application/json";
+  const c = code !== undefined ? code : getCode();
+  if (c) headers["x-organiser-code"] = c;
+  const res = await fetch(`/api/live${path}`, { method, headers, body: body != null ? JSON.stringify(body) : undefined, cache: "no-store" });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+let pushTimer = null, pollTimer = null;
+function schedulePush() {
+  if (readOnly || !doc || !getCode()) return;
+  ui.cloud = "pending";
+  updateSaveBadge();
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushDoc, 450);
+}
+async function pushDoc() {
+  if (!doc || !getCode()) return;
+  ui.cloud = "pending";
+  try {
+    const { ok, status } = await api("/" + encodeURIComponent(doc.id), { method: "PUT", body: { doc } });
+    if (status === 401) { ui.cloud = "auth"; ui.codeOk = false; }
+    else if (ok) { ui.cloud = "ok"; ui.cloudAt = Date.now(); ui.codeOk = true; }
+    else ui.cloud = "err";
+  } catch { ui.cloud = "offline"; }
+  updateSaveBadge();
+}
+function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+function startPoll(id) {
+  stopPoll();
+  pollTimer = setInterval(async () => {
+    if (!readOnly) return;
+    try {
+      const { ok, data } = await api("/" + encodeURIComponent(id));
+      if (ok && data.doc && data.doc.meta && data.doc.meta.updated !== doc?.meta?.updated) {
+        doc = normalizeDoc(data.doc);
+        render();
+      }
+    } catch {}
+  }, 4000);
+}
+function liveUrl(id) { return `${location.origin}/live/${encodeURIComponent(id)}`; }
+function parseRoute() {
+  const path = (location.pathname.replace(/\/+$/, "") || "/");
+  const hash = location.hash.replace(/^#\/?/, "");
+  const q = new URLSearchParams(location.search);
+  if (path === "/live" || path.startsWith("/live/")) {
+    const parts = path.split("/").filter(Boolean);
+    const tabCand = (hash.split("/")[0] || "").replace(/^#/, "");
+    const tab = ["poules", "tableau", "classement", "documents"].includes(tabCand) ? tabCand : "poules";
+    return { kind: "live", id: parts[1] || "", tab };
+  }
+  if (q.has("live")) return { kind: "live", id: q.get("live") || "", tab: "poules" };
+  const [kind, a, b] = hash.split("/");
+  return { kind: kind || "home", a, b };
 }
 
 // ---------------- Lien public (données compressées dans l'adresse) ----------------
@@ -216,29 +283,65 @@ async function decodeDoc(s) {
 
 // ---------------- Routage ----------------
 async function route() {
-  const h = location.hash.replace(/^#\/?/, "");
-  const [kind, a, b] = h.split("/");
+  stopPoll();
   ui.print = null; closeSheet();
-  if (kind === "t" && a) {
-    const d = store.load(a);
+  const r = parseRoute();
+  if (r.kind === "live") {
+    readOnly = true; ui.page = "live"; ui.tab = r.tab || "poules"; ui.liveId = r.id;
+    if (!r.id) {
+      doc = null;
+      try { const { ok, data } = await api(""); ui.liveList = ok ? (data.tournaments || []) : []; }
+      catch { ui.liveList = []; ui.cloud = "offline"; }
+      render(); return;
+    }
+    try {
+      const { ok, data } = await api("/" + encodeURIComponent(r.id));
+      if (!ok || !data.doc) {
+        doc = null;
+        $app.innerHTML = `<header class="top"><div class="top-row wrap"><a href="/live" class="back">‹</a><h1>Tournoi introuvable</h1></div></header><main class="wrap"><div class="card"><p>Ce lien en direct ne correspond à aucun tournoi publié, ou il a été retiré.</p><p><a class="b sec" href="/live">Voir les tournois en direct</a></p></div></main>`;
+        return;
+      }
+      doc = normalizeDoc(data.doc);
+      render();
+      startPoll(r.id);
+    } catch {
+      doc = null;
+      $app.innerHTML = `<main class="wrap"><div class="card"><h2>Hors ligne</h2><p>Impossible de charger le tournoi en direct. Vérifie la connexion et réessaie.</p></div></main>`;
+    }
+    return;
+  }
+  if (r.kind === "t" && r.a) {
+    const d = store.load(r.a);
     if (!d) { location.hash = "#/"; return; }
-    doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = b || ui.tab || "inscriptions";
-  } else if (kind === "r" && a) {
-    try { doc = await decodeDoc(a); readOnly = true; ui.page = "public"; ui.tab = ["poules", "tableau", "classement", "documents"].includes(b) ? b : "classement"; }
-    catch { doc = null; readOnly = true; $app.innerHTML = `<main><div class="card"><h2>Lien invalide</h2><p>Ce lien de résultats est incomplet. Demande un nouveau lien à l'organisation.</p></div></main>`; return; }
-  } else if (kind === "joueurs") {
+    doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = r.b || ui.tab || "inscriptions";
+    if (getCode()) {
+      try {
+        const { ok, data } = await api("/" + encodeURIComponent(d.id));
+        if (ok && data.doc && (data.doc.meta?.updated || 0) > (d.meta?.updated || 0)) {
+          doc = normalizeDoc(data.doc); store.save(doc);
+        } else schedulePush();
+      } catch { ui.cloud = "offline"; }
+    }
+  } else if (r.kind === "r" && r.a) {
+    try { doc = await decodeDoc(r.a); readOnly = true; ui.page = "public"; ui.tab = ["poules", "tableau", "classement", "documents"].includes(r.b) ? r.b : "classement"; }
+    catch { doc = null; readOnly = true; $app.innerHTML = `<main class="wrap"><div class="card"><h2>Lien invalide</h2><p>Ce lien de résultats est incomplet. Demande un nouveau lien à l'organisation.</p></div></main>`; return; }
+  } else if (r.kind === "joueurs") {
     doc = null; readOnly = false; ui.page = "joueurs";
   } else { doc = null; readOnly = false; ui.page = "home"; }
   render();
 }
 window.addEventListener("hashchange", route);
+window.addEventListener("popstate", route);
+window.addEventListener("online", () => { if (!readOnly && doc && getCode()) schedulePush(); });
 
 // ---------------- Rendu ----------------
 function render() {
   const keep = [...document.querySelectorAll("[data-keep-scroll]")].map((el) => [el.dataset.keepScroll, el.scrollLeft, el.scrollTop]);
   const ae = document.activeElement, fsel = ae && ae.dataset && ae.dataset.ch ? `[data-ch="${ae.dataset.ch}"]` + ["id", "i", "side", "k"].filter((k) => ae.dataset[k] != null).map((k) => `[data-${k}="${ae.dataset[k]}"]`).join("") : null;
+  document.body.dataset.mode = readOnly ? "public" : "org";
   if (ui.print) $app.innerHTML = renderPrint();
   else if (ui.page === "joueurs") $app.innerHTML = renderJoueurs();
+  else if (ui.page === "live" && !doc) $app.innerHTML = renderLiveList();
   else if (!doc) $app.innerHTML = renderHome();
   else $app.innerHTML = renderTournament();
   if (fsel) { const f = document.querySelector(fsel); if (f) f.focus({ preventScroll: true }); }
@@ -248,7 +351,16 @@ function updateSaveBadge() {
   const el = document.querySelector(".savebadge");
   if (el) el.innerHTML = saveBadge();
 }
-const saveBadge = () => readOnly ? `<span class="sync readonly">Lecture seule</span>` : `<span class="sync ok">Enregistré sur cet appareil</span>`;
+function saveBadge() {
+  if (readOnly && ui.page === "live") return `<span class="sync live">En direct</span>`;
+  if (readOnly) return `<span class="sync readonly">Lecture seule</span>`;
+  if (ui.cloud === "ok") return `<span class="sync ok">Enregistré · en ligne</span>`;
+  if (ui.cloud === "pending") return `<span class="sync pending">Publication…</span>`;
+  if (ui.cloud === "offline") return `<span class="sync off">Hors ligne · copie locale</span>`;
+  if (ui.cloud === "auth") return `<span class="sync err">Code organisateur refusé</span>`;
+  if (ui.cloud === "err") return `<span class="sync err">Publication impossible</span>`;
+  return `<span class="sync ok">Enregistré sur cet appareil</span>`;
+}
 const catClass = (c) => (c === "Masculin" ? "H" : c === "Mixte" ? "M" : "F");
 const fmtDate = (s) => { if (!s) return ""; const d = new Date(s + "T12:00:00"); return isNaN(d) ? s : d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }); };
 
@@ -263,7 +375,7 @@ function renderHome() {
       <div class="card"><h2>Mes tournois</h2>
         ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/inscriptions"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))} · ${t.teams || 0} équipes</span></span><span class="chev">›</span></a>`).join("")}</div>`
           : `<p class="muted">Aucun tournoi pour l'instant. Les champs ci-contre sont vides : remplis-les pour en créer un.</p>`}
-        <p class="muted small">Chaque catégorie (féminin, masculin) est un tournoi à part. Les données restent sur cet appareil et sont enregistrées automatiquement.</p>
+        <p class="muted small">Chaque catégorie (féminin, masculin) est un tournoi à part. Sauvegarde automatique sur cet appareil, et en ligne si le code organisateur est enregistré.</p>
         <div class="row mt">${armBtn("wipeall", "Nouveau tournoi / Tout effacer", "Tout effacer sur cet appareil ?")}</div>
         <p class="muted small">Efface tous les tournois et scores de cet appareil. L'annuaire officiel des joueuses et joueurs du 22 novembre sera rechargé (les modifications faites à l'annuaire seront aussi perdues).</p>
       </div>
@@ -280,9 +392,31 @@ function renderHome() {
         <p class="muted small">${nPlay} joueuses et joueurs enregistrés (liste du 22 novembre 2026). Les paires se composent dans chaque tournoi.</p>
         <a class="b sec" href="#/joueurs">Voir et modifier l'annuaire</a>
         <hr><h3>Reprendre une sauvegarde</h3>
-        <p class="muted small">Pour passer d'un ordinateur à un téléphone : exporte le fichier depuis l'onglet Documents, puis importe-le ici.</p>
+        <p class="muted small">Pour passer d'un ordinateur à un téléphone : exporte le fichier depuis l'onglet Documents, puis importe-le ici. Utile aussi hors ligne.</p>
         <input type="file" accept="application/json,.json" data-ch="import">
       </div>
+      <div class="card"><h2>Code organisateur</h2>
+        ${getCode() ? `<p class="ok-msg">Code mémorisé sur cet appareil. Les scores saisis ici sont publiés en direct pour les participants.</p>
+          <div class="row mt"><button class="b sm sec" data-act="code-forget">Oublier le code de cet appareil</button></div>`
+          : `<p class="muted small">Pour publier le tournoi en direct, entre une fois le code organisateur (le même pour Meyann et Louis). Il reste sur cet appareil, il n'est pas renvoyé aux participants.</p>
+          <form data-form="orgcode" class="row mt"><input class="grow" name="code" type="password" autocomplete="off" spellcheck="false" placeholder="Code organisateur" required><button class="b">Enregistrer</button></form>
+          ${ui.cloud === "auth" ? `<p class="err">Ce code a été refusé. Vérifie-le et réessaie.</p>` : ""}`}
+        <p class="muted small mt">Les participants n'ont pas besoin de code : ils ouvrent <a href="/live">le tableau en direct</a>.</p>
+        <a class="b sec mt" href="/live">Voir le tableau en direct</a>
+      </div>
+    </div>
+  </main>`;
+}
+function renderLiveList() {
+  const list = ui.liveList || [];
+  return `
+  <header class="top"><div class="top-row wrap"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMVB · En direct</h1></div></header>
+  <main class="wrap">
+    <div class="card">
+      <p class="live-kicker">Beach-volley · Martinique</p>
+      <h2>Tournois en cours</h2>
+      ${list.length ? `<div class="tlist">${list.map((t) => `<a href="/live/${esc(t.id)}"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))}${t.place ? " · " + esc(t.place) : ""}</span></span><span class="chev">›</span></a>`).join("")}</div>`
+        : `<p class="muted">Aucun tournoi n'est publié en direct pour le moment.</p>`}
     </div>
   </main>`;
 }
@@ -427,18 +561,20 @@ function renderTournament() {
   const tabs = readOnly ? TABS.filter(([k]) => k !== "equipes" && k !== "inscriptions") : TABS;
   if (!tabs.find(([k]) => k === ui.tab)) ui.tab = tabs[0][0];
   const m = doc.meta;
+  const back = ui.page === "live" ? `<a class="back" href="/live" title="Tournois en direct">‹</a>` : (readOnly ? `<img src="/lmvb-logo.svg" alt="" class="logo">` : `<a class="back" href="#/" title="Mes tournois">‹</a>`);
   return `
   <header class="top"><div class="wrap">
     <div class="top-row">
-      ${readOnly ? `<img src="/lmvb-logo.svg" alt="" class="logo">` : `<a class="back" href="#/" title="Mes tournois">‹</a>`}
+      ${back}
       <h1>${esc(m.name || "Tournoi")} <span class="badge ${catClass(m.category)}">${esc(m.category)}</span></h1>
       <span class="savebadge">${saveBadge()}</span>
     </div>
     <div class="sub">${esc(fmtDate(m.date))}${m.place ? " · " + esc(m.place) : ""} · ${m.sets == 3 ? "2 sets gagnants de 21" : "1 set de 21"}</div>
-    <nav class="tabs">${tabs.map(([k, l]) => `<button data-act="tab" data-v="${k}" class="${ui.tab === k ? "on" : ""}">${l}</button>`).join("")}</nav>
+    <nav class="tabs" aria-label="Sections du tournoi">${tabs.map(([k, l]) => `<button data-act="tab" data-v="${k}" class="${ui.tab === k ? "on" : ""}">${l}</button>`).join("")}</nav>
   </div></header>
   <main class="wrap">
-    ${readOnly ? `<div class="banner">Résultats publiés par l'organisation LMVB — lecture seule.</div>` : ""}
+    ${ui.page === "live" ? `<div class="banner live-banner"><span class="pulse" aria-hidden="true"></span> Résultats en direct — la page se met à jour toute seule.</div>` : (readOnly ? `<div class="banner">Résultats publiés par l'organisation LMVB — lecture seule.</div>` : "")}
+    ${!readOnly && !getCode() ? `<div class="banner">Pour que les participants voient les scores en direct, enregistre le code organisateur depuis l'accueil.</div>` : ""}
     ${ui.tab === "inscriptions" ? tabInscriptions() : ui.tab === "equipes" ? tabTeams() : ui.tab === "poules" ? tabPools() : ui.tab === "tableau" ? tabBracket() : ui.tab === "classement" ? tabRanking() : tabDocs()}
   </main>`;
 }
@@ -504,10 +640,69 @@ function rankTable(rows, opts = {}) {
   ${rows.map((r) => `<tr class="${opts.q && r.rank <= opts.q ? "q" : ""}"><td><span class="num-badge">${r.rank}</span></td><td>${esc(r.name)}</td><td class="n">${r.played}</td><td class="n">${r.wins}</td><td class="n">${r.losses}</td><td class="n"><b>${r.pts}</b></td><td class="n">${r.pf}</td><td class="n">${r.pa}</td><td class="n">${r.diff > 0 ? "+" : ""}${r.diff}</td><td class="n">${C.fmtRatio(r.ratio)}</td></tr>`).join("")}
   </tbody></table></div>`;
 }
+function fmtScoreSets(m) {
+  if (m.forfeit) return "forfait";
+  const s = (m.s || []).filter((x) => x && x[0] !== "" && x[0] != null && x[1] !== "" && x[1] != null);
+  return s.length ? s.map((x) => `${x[0]}–${x[1]}`).join("  ") : "–";
+}
+function matchState(m) {
+  if (C.scoreOf(m.s, m.forfeit, doc.meta.sets)) return "done";
+  if (m.live) return "live";
+  return "next";
+}
+function stateLabel(st) { return st === "live" ? "En cours" : st === "done" ? "Terminé" : "À venir"; }
+function boardCard(item) {
+  const { a, b, label, court, time, state, score, act } = item;
+  return `<article class="mc ${state}">
+    <div class="mc-top"><span class="st">${state === "live" ? `<span class="pulse"></span>` : ""}${stateLabel(state)}</span>
+      <span class="muted small">${esc(label)}${court ? " · T. " + esc(court) : ""}${time ? " · " + esc(time) : ""}</span></div>
+    <div class="mc-grid">
+      <div class="mc-team ${item.wa ? "w" : ""}">${esc(a)}</div>
+      <div class="mc-score">${esc(score)}</div>
+      <div class="mc-team r ${item.wb ? "w" : ""}">${esc(b)}</div>
+    </div>
+    ${act || ""}
+  </article>`;
+}
+function liveBoard() {
+  const items = [];
+  for (const p of C.poolsOf(doc)) {
+    C.poolMatches(doc, p.id).forEach((m) => {
+      const sc = C.scoreOf(m.s, m.forfeit, doc.meta.sets);
+      items.push({
+        state: matchState(m), a: C.teamName(doc, m.a), b: C.teamName(doc, m.b),
+        wa: sc && sc.winner === "A", wb: sc && sc.winner === "B",
+        score: fmtScoreSets(m), label: "Poule " + p.name, court: p.court, time: m.time, order: m.order ?? 0, key: "p-" + m.id,
+      });
+    });
+  }
+  const br = C.resolveBracket(doc);
+  for (const mid of br.spec.ORDER) {
+    const r = br.res[mid];
+    if (r.status !== "ready" && r.status !== "done") continue;
+    const info = (doc.bracket.info || {})[mid] || {};
+    const state = r.status === "done" ? "done" : (info.live ? "live" : "next");
+    items.push({
+      state, a: C.teamName(doc, r.a), b: C.teamName(doc, r.b),
+      wa: r.status === "done" && r.winner === r.a, wb: r.status === "done" && r.winner === r.b,
+      score: r.status === "done" ? (r.forfeit ? "forfait" : C.fmtSets(r.s).replace(/-/g, "–").replace(/, /g, "  ") || "–") : "–",
+      label: "M" + mid + (br.spec.STAGE[mid] ? " · " + br.spec.STAGE[mid] : ""), time: info.time, court: info.court,
+      order: 1000 + mid, key: "b-" + mid,
+    });
+  }
+  const live = items.filter((x) => x.state === "live");
+  const next = items.filter((x) => x.state === "next").slice(0, 8);
+  if (!live.length && !next.length) return "";
+  return `<section class="live-board">
+    ${live.length ? `<h2>En ce moment</h2><div class="mc-list">${live.map(boardCard).join("")}</div>` : ""}
+    ${next.length ? `<h2>À suivre</h2><div class="mc-list">${next.map(boardCard).join("")}</div>` : ""}
+  </section>`;
+}
 function tabPools() {
   const pools = C.poolsOf(doc);
   const unassigned = C.teamsOf(doc).filter((t) => !t.poolId || !doc.pools[t.poolId]);
   return `
+  ${liveBoard()}
   ${!readOnly && unassigned.length ? `<div class="banner">${unassigned.length} équipe(s) sans poule : ${unassigned.map((t) => esc(t.name)).join(", ")}.</div>` : ""}
   ${!pools.length ? `<div class="card"><p>Aucune poule. ${readOnly ? "" : "Génère-les depuis l'onglet <b>Équipes</b>, ou ajoute une poule ci-dessous."}</p></div>` : ""}
   <div class="pools-grid">${pools.map((p) => poolCard(p, unassigned)).join("")}</div>
@@ -530,13 +725,16 @@ function poolCard(p, unassigned) {
     ${matches.map((m, i) => {
       const sc = C.scoreOf(m.s, m.forfeit, doc.meta.sets);
       const wa = sc && sc.winner === "A", wb = sc && sc.winner === "B";
-      return `<div class="pm ${sc ? "done" : ""}">
-        <div class="pm-top"><span class="muted">${i + 1}${m.time ? " · " + esc(m.time) : ""}${m.ref ? " · arb. " + L(m.ref) : ""}</span>
-        ${readOnly ? "" : `<input class="time" data-ch="pm-time" data-id="${m.id}" value="${esc(m.time || "")}" placeholder="Heure" aria-label="Heure">
+      const st = matchState(m);
+      return `<div class="pm ${st}">
+        <div class="pm-top"><span class="st">${st === "live" ? `<span class="pulse"></span>` : ""} ${stateLabel(st)}</span>
+        <span class="muted">${i + 1}${m.time ? " · " + esc(m.time) : ""}${m.ref ? " · arb. " + L(m.ref) : ""}</span>
+        ${readOnly ? "" : `${sc ? "" : `<button class="b sm ${m.live ? "armed" : "sec"}" data-act="pm-live" data-id="${m.id}">${m.live ? "Arrêter le direct" : "En cours"}</button>`}
+          <input class="time" data-ch="pm-time" data-id="${m.id}" value="${esc(m.time || "")}" placeholder="Heure" aria-label="Heure">
           <select class="ff" data-ch="pm-ff" data-id="${m.id}" aria-label="Forfait"><option value="">Pas de forfait</option><option value="A" ${m.forfeit === "A" ? "selected" : ""}>Forfait ${L(m.a)}</option><option value="B" ${m.forfeit === "B" ? "selected" : ""}>Forfait ${L(m.b)}</option></select>
           <button class="icon" data-act="pm-del" data-id="${m.id}" aria-label="Supprimer le match">✕</button>`}</div>
         <div class="pm-body"><span class="tn ${wa ? "w" : ""}"><b>${L(m.a)}</b> ${esc(C.shortName(doc, m.a))}</span>
-          <span class="sets">${readOnly ? `<b>${sc ? (m.forfeit ? "forfait" : esc(C.fmtSets(m.s))) : "—"}</b>` : setInputs("pm", m.id, m.s, doc.meta.sets, !!m.forfeit)}</span>
+          <span class="sets">${readOnly ? `<b class="score-read">${sc ? (m.forfeit ? "forfait" : esc(C.fmtSets(m.s).replace(/-/g, "–"))) : "–"}</b>` : setInputs("pm", m.id, m.s, doc.meta.sets, !!m.forfeit)}</span>
           <span class="tn r ${wb ? "w" : ""}">${esc(C.shortName(doc, m.b))} <b>${L(m.b)}</b></span></div>
       </div>`;
     }).join("")}
@@ -641,7 +839,8 @@ function bracketBox(br, m, interactive, spec, lay) {
   }).join("");
   const when = [info.time, info.court].filter(Boolean).map(esc).join(" · ");
   const click = interactive && (r.status === "ready" || r.status === "done");
-  return `<div class="bx ${r.status} ${click ? "click" : ""}" style="${st}" ${click ? `data-act="bm" data-v="${m}" role="button" tabindex="0" aria-label="Saisir le résultat du match ${m}"` : ""}>
+  const liveOn = !!(info.live && r.status !== "done");
+  return `<div class="bx ${r.status} ${liveOn ? "live" : ""} ${click ? "click" : ""}" style="${st}" ${click ? `data-act="bm" data-v="${m}" role="button" tabindex="0" aria-label="Saisir le résultat du match ${m}"` : ""}>
     <div class="bh"><span class="mn">${spec.titles[m] || "M" + m}</span>${when ? `<span class="tt">${when}</span>` : ""}<span class="dd">${dests(m, spec)}</span></div>${sides}</div>`;
 }
 function bracketSVG(br, spec, lay) {
@@ -764,6 +963,7 @@ function openMatchSheet(m) {
     <label class="f">Forfait</label><select id="bs-ff"><option value="">Pas de forfait</option><option value="A" ${ff === "A" ? "selected" : ""}>Forfait de A (${esc(C.shortName(doc, r.a))})</option><option value="B" ${ff === "B" ? "selected" : ""}>Forfait de B (${esc(C.shortName(doc, r.b))})</option></select>
     <div class="two"><div><label class="f">Heure</label><input id="bs-time" value="${esc(info.time || "")}" placeholder="Heure"></div><div><label class="f">Terrain</label><input id="bs-court" value="${esc(info.court || "")}" placeholder="Terrain"></div></div>
     <p class="err" id="bs-err"></p>
+    ${r.status !== "done" ? `<div class="row mt"><button class="b sm ${info.live ? "armed" : "sec"}" data-act="bm-live" data-v="${m}">${info.live ? "Retirer « en cours »" : "Marquer en cours"}</button></div>` : ""}
     <div class="row mt"><button class="b grow" data-act="bm-save" data-v="${m}">Valider</button>${res ? `<button class="b danger" data-act="bm-clear" data-v="${m}">Effacer</button>` : ""}</div></div>`;
   $sheet.classList.remove("hidden"); $sheet.setAttribute("aria-hidden", "false");
   setTimeout(() => document.getElementById("bs-0-0")?.focus(), 50);
@@ -818,12 +1018,18 @@ function tabDocs() {
       <button class="b" data-act="print" data-v="bracket">Tableau double élimination</button>
       <button class="b sec" data-act="print" data-v="all">Tout (poules + tableau + classement)</button>
     </div></div>
-  ${readOnly ? "" : `<div class="card"><h2>Lien public des résultats</h2>
-    <p class="muted small">Crée un lien en lecture seule avec les résultats actuels (poules, tableau, classement). Les participants l'ouvrent sur leur téléphone, sans compte. Après de nouveaux scores, recrée le lien et renvoie-le.</p>
-    <button class="b" data-act="publish">Créer le lien public</button>
+  ${readOnly ? "" : `<div class="card"><h2>Lien public en direct</h2>
+    <p class="muted small">Les participants ouvrent ce lien sur leur téléphone : poules, classement et tableau se mettent à jour tout seuls, toutes les quelques secondes. Ils ne peuvent rien modifier. ${getCode() ? "Le tournoi est publié dès que tu saisis un score (ou dès l'enregistrement)." : "Enregistre d'abord le code organisateur sur l'accueil pour activer la publication."}</p>
+    <div class="live-url-box"><input readonly value="${esc(liveUrl(doc.id))}" id="livelink-in" class="mt"></div>
+    <div class="row mt"><button class="b" data-act="copylive">Copier le lien</button><a class="b sec" href="${esc(liveUrl(doc.id))}" target="_blank" rel="noopener">Ouvrir</a>
+      ${armBtn("unpublish", "Retirer du direct", "Retirer ce tournoi du direct ?")}</div>
+    </div>
+  <div class="card"><h2>Copie figée (lien dans l'adresse)</h2>
+    <p class="muted small">Ancien mode : une photo des résultats au moment où tu crées le lien. Après de nouveaux scores, il faut en recréer un. Pratique si tu es hors ligne.</p>
+    <button class="b sec" data-act="publish">Créer un lien figé</button>
     <div id="publink"></div></div>
   <div class="card"><h2>Sauvegarde</h2>
-    <p class="muted small">Tout est enregistré automatiquement dans ce navigateur. Pour garder une copie ou passer sur un autre appareil, exporte le fichier puis importe-le depuis l'accueil.</p>
+    <p class="muted small">Tout est enregistré automatiquement dans ce navigateur, et en ligne si le code organisateur est présent. Pour une copie de secours, exporte le fichier puis importe-le depuis l'accueil.</p>
     <button class="b sec" data-act="export">Exporter le fichier du tournoi</button></div>`}
   </div>`;
 }
@@ -899,7 +1105,8 @@ function swapOrder(list, id, dir, key) {
   commit((d) => { list.forEach((t, k) => (d.teams[t.id][key] = k)); d.teams[a.id][key] = j; d.teams[b.id][key] = i; });
 }
 const actions = {
-  tab: (v) => { ui.tab = v; ui.armed = null; history.replaceState(null, "", readOnly ? location.hash.replace(/^(#\/r\/[^/]+).*/, `$1/${v}`) : `#/t/${doc.id}/${v}`); render(); window.scrollTo(0, 0); },
+  tab: (v) => { ui.tab = v; ui.armed = null; const url = ui.page === "live" && doc ? `/live/${doc.id}#/${v}` : (readOnly && location.hash.startsWith("#/r/") ? location.hash.replace(/^(#\/r\/[^/]+).*/, `$1/${v}`) : `#/t/${doc.id}/${v}`); history.replaceState(null, "", url); render(); window.scrollTo(0, 0); },
+
   arm: (v) => {
     if (ui.armed === v) { ui.armed = null; return doArmed(v); }
     ui.armed = v; render(); clearTimeout(ui.armTimer); ui.armTimer = setTimeout(() => { if (ui.armed === v) { ui.armed = null; render(); } }, 4000);
@@ -919,6 +1126,10 @@ const actions = {
   "pt-remove": (_, el) => commit((d) => { const t = d.teams[el.dataset.id]; const pid = t.poolId; delete t.poolId; for (const [id, m] of Object.entries(d.matches)) if (m.poolId === pid && (m.a === t.id || m.b === t.id)) delete d.matches[id]; }),
   "pm-del": (_, el) => commit((d) => delete d.matches[el.dataset.id]),
   "pm-add": (_, el) => { const pid = el.dataset.id, a = document.getElementById("nm-a-" + pid).value, b = document.getElementById("nm-b-" + pid).value; if (!a || !b || a === b) return toast("Choisis deux équipes différentes"); commit((d) => { d.matches[C.uid("m")] = { poolId: pid, a, b, s: [], order: nextOrder(Object.fromEntries(Object.entries(d.matches).filter(([, m]) => m.poolId === pid))) }; }); },
+  "pm-live": (_, el) => commit((d) => { const m = d.matches[el.dataset.id]; if (m) m.live = !m.live; }),
+  "bm-live": (v) => commit((d) => { d.bracket.info = d.bracket.info || {}; const info = d.bracket.info[+v] || {}; info.live = !info.live; d.bracket.info[+v] = info; }),
+  "code-forget": () => { setCode(""); ui.cloud = null; ui.codeOk = false; toast("Code oublié sur cet appareil"); render(); },
+  copylive: async () => { const v = document.getElementById("livelink-in")?.value || (doc ? liveUrl(doc.id) : ""); try { await navigator.clipboard.writeText(v); toast("Lien copié"); } catch { document.getElementById("livelink-in")?.select(); toast("Sélectionné : copie-le"); } },
   zoom: (v) => { ui.zoom = Math.min(2.2, Math.max(0.5, ui.zoom * (v > 0 ? 1.2 : 1 / 1.2))); render(); },
   seedpools: () => doArmed("seedpools"),
   seedorder: () => doArmed("seedorder"),
@@ -931,7 +1142,7 @@ const actions = {
     const forfeit = document.getElementById("bs-ff").value || null;
     const time = document.getElementById("bs-time").value.trim(), court = document.getElementById("bs-court").value.trim();
     if (!forfeit && !C.scoreOf(s, null, doc.meta.sets)) { document.getElementById("bs-err").textContent = "Score incomplet : saisis au moins un set avec un vainqueur (ou un forfait)."; return; }
-    commit((d) => { d.bracket.results = d.bracket.results || {}; d.bracket.info = d.bracket.info || {}; d.bracket.results[m] = { a: r.a, b: r.b, s, forfeit }; d.bracket.info[m] = { time, court }; });
+    commit((d) => { d.bracket.results = d.bracket.results || {}; d.bracket.info = d.bracket.info || {}; d.bracket.results[m] = { a: r.a, b: r.b, s, forfeit }; d.bracket.info[m] = { time, court, live: false }; });
     closeSheet(); toast(`M${m} enregistré`);
   },
   "bm-clear": (v) => { commit((d) => delete d.bracket.results[+v]); closeSheet(); },
@@ -963,6 +1174,16 @@ function doArmed(key) {
     return;
   }
   if (k === "deltour") { store.remove(doc.id); location.hash = "#/"; return; }
+  if (k === "unpublish") {
+    if (!getCode()) return toast("Enregistre le code organisateur pour retirer le tournoi du direct");
+    api("/" + encodeURIComponent(doc.id), { method: "DELETE" }).then(({ ok, status }) => {
+      if (status === 401) { ui.cloud = "auth"; toast("Code refusé"); }
+      else if (ok) toast("Tournoi retiré du direct");
+      else toast("Impossible de retirer le tournoi");
+      render();
+    }).catch(() => toast("Hors ligne"));
+    return;
+  }
   if (k === "delplayer") {
     const db = annuaire.load();
     delete db.players[id];
@@ -1026,11 +1247,21 @@ document.addEventListener("submit", (e) => {
   const f = e.target.closest("form[data-form]"); if (!f) return;
   e.preventDefault();
   const data = Object.fromEntries(new FormData(f));
+  if (f.dataset.form === "orgcode") {
+    const code = (data.code || "").trim();
+    if (!code) return toast("Entre le code organisateur");
+    api("", { method: "POST", code }).then(({ ok, status }) => {
+      if (ok) { setCode(code); ui.cloud = "ok"; ui.codeOk = true; toast("Code enregistré sur cet appareil"); render(); if (doc) schedulePush(); }
+      else { ui.cloud = status === 401 ? "auth" : "err"; toast(status === 401 ? "Code refusé" : "Vérification impossible"); render(); }
+    }).catch(() => { toast("Hors ligne : le code sera vérifié dès que le réseau revient"); setCode(code); ui.cloud = "offline"; render(); });
+    return;
+  }
   if (f.dataset.form === "create") {
     if (!data.category || !data.sets || !data.name.trim()) return toast("Indique le nom, la catégorie et le format");
     const d = C.emptyDoc(C.uid("x"));
     Object.assign(d.meta, { name: data.name.trim(), category: data.category, date: data.date, place: (data.place || "").trim(), sets: +data.sets });
     store.save(d); location.hash = `#/t/${d.id}/inscriptions`;
+    if (getCode()) { doc = d; schedulePush(); }
   } else if (f.dataset.form === "addteam") { addTeams([data.name]); setTimeout(() => document.querySelector('form[data-form="addteam"] input')?.focus(), 0); }
   else if (f.dataset.form === "bulk") addTeams(String(data.list).split(/\r?\n/));
   else if (f.dataset.form === "addpool") commit((d) => { const pid = C.uid("p"); d.pools[pid] = { name: data.name.trim(), court: (data.court || "").trim(), order: nextOrder(d.pools) }; });
@@ -1088,7 +1319,7 @@ document.addEventListener("change", (e) => {
   if (ch === "pool-name") return commit((d) => { if (el.value.trim()) d.pools[id].name = el.value.trim(); });
   if (ch === "pool-court") return commit((d) => { d.pools[id].court = el.value.trim(); });
   if (ch === "pt-add") return el.value && commit((d) => { const t = d.teams[el.value]; t.poolId = id; t.poolOrder = C.poolTeams(d, id).length; });
-  if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); }, { silent: !C.scoreOf(readSets("pm", id), null, doc.meta.sets) });
+  if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); if (C.scoreOf(d.matches[id].s, d.matches[id].forfeit, d.meta.sets)) d.matches[id].live = false; }, { silent: !C.scoreOf(readSets("pm", id), null, doc.meta.sets) });
   if (ch === "pm-time") return commit((d) => { d.matches[id].time = el.value.trim(); }, { silent: true });
   if (ch === "pm-ff") return commit((d) => { d.matches[id].forfeit = el.value || null; });
   if (ch === "seed") return commit((d) => { const size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => (d.bracket.seeds || [])[i] || null); d.bracket.seeds[+el.dataset.i] = el.value || null; });
