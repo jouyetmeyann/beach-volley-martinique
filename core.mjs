@@ -1,15 +1,107 @@
 // Logique du tournoi LMVB — sans dépendance, utilisée par l'appli et les tests.
-export const CATEGORIES = ["Féminin", "Masculin", "Mixte"];
+export const CATEGORIES = ["Féminin", "Masculin"];
+export const DIVS = [
+  { key: "F", label: "Féminin", short: "F", cls: "F" },
+  { key: "M", label: "Masculin", short: "H", cls: "H" },
+];
+export const divKey = (k) => (k === "M" ? "M" : "F");
+export const divLabel = (k) => (divKey(k) === "M" ? "Masculin" : "Féminin");
 export const BYE = "BYE";
 export const uid = (p = "") => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 
-export function emptyDoc(id) {
+export function defaultRules(fromSets) {
+  const win = fromSets === 3 || fromSets === 2 ? 2 : 1;
   return {
-    id, version: 6,
-    meta: { name: "", category: "Féminin", date: "", place: "", sets: 1, created: Date.now(), updated: Date.now() },
+    pointsPool: 21, pointsBracket: 21, pointsFinals: 21,
+    winSetsPool: win, winSetsBracket: win, winSetsFinals: win,
+    tieBreak: 15,
+    nPools: null, poolTarget: 4, qualifiers: 0,
+    tiebreak: ["wins", "ratio", "h2h", "pf"],
+    useTournament: true,
+  };
+}
+export const TIEBREAK_OPTS = [
+  { id: "wins", label: "Victoires" },
+  { id: "ratio", label: "Ratio de points" },
+  { id: "h2h", label: "Confrontation directe" },
+  { id: "pf", label: "Points marqués" },
+  { id: "diff", label: "Différence de points" },
+  { id: "sets", label: "Différence de sets" },
+];
+export function emptyDivision(fromSets) {
+  return {
     teams: {}, pools: {}, matches: {}, pairs: {},
     bracket: { seeds: [], results: {}, info: {}, nTeams: null, size: null },
+    modalites: defaultRules(fromSets),
   };
+}
+export function emptyDoc(id) {
+  return {
+    id, version: 8,
+    meta: { name: "", date: "", place: "", sets: 1, rules: defaultRules(1), created: Date.now(), updated: Date.now() },
+    divisions: { F: emptyDivision(1), M: emptyDivision(1) },
+  };
+}
+function isDivision(x) {
+  return x && typeof x === "object" && "teams" in x && "bracket" in x;
+}
+export function ensureDivisions(d) {
+  if (!d) return d;
+  if (d.divisions && isDivision(d.divisions.F) && isDivision(d.divisions.M)) {
+    for (const k of ["F", "M"]) {
+      const s = d.divisions[k];
+      if (!s.pairs) s.pairs = {};
+      if (!s.teams) s.teams = {};
+      if (!s.pools) s.pools = {};
+      if (!s.matches) s.matches = {};
+      if (!s.bracket) s.bracket = { seeds: [], results: {}, info: {}, nTeams: null, size: null };
+      if (!("nTeams" in s.bracket)) s.bracket.nTeams = null;
+      if (!("size" in s.bracket)) s.bracket.size = null;
+      s.modalites = { ...defaultRules(d.meta && d.meta.sets), ...(s.modalites || {}) };
+    }
+    if (!d.meta) d.meta = {};
+    if (!d.meta.rules) d.meta.rules = defaultRules(d.meta.sets);
+    else d.meta.rules = { ...defaultRules(d.meta.sets), ...d.meta.rules };
+    return d;
+  }
+  // Ancien tournoi (une seule catégorie) : on range les données dans le tableau correspondant, ou Masculin si inconnu.
+  const key = d.meta && d.meta.category === "Féminin" ? "F" : "M";
+  const slice = {
+    teams: d.teams || {},
+    pools: d.pools || {},
+    matches: d.matches || {},
+    pairs: d.pairs || {},
+    bracket: d.bracket || { seeds: [], results: {}, info: {}, nTeams: null, size: null },
+  };
+  if (!("nTeams" in slice.bracket)) slice.bracket.nTeams = null;
+  if (!("size" in slice.bracket)) slice.bracket.size = null;
+  d.divisions = { F: emptyDivision(d.meta && d.meta.sets), M: emptyDivision(d.meta && d.meta.sets) };
+  d.divisions[key] = { ...emptyDivision(d.meta && d.meta.sets), ...slice };
+  delete d.teams; delete d.pools; delete d.matches; delete d.pairs; delete d.bracket;
+  return ensureDivisions(d);
+}
+export function bindDoc(d, key) {
+  ensureDivisions(d);
+  const k = divKey(key);
+  const facade = { id: d.id, version: d.version, _div: k };
+  Object.defineProperty(facade, "meta", { enumerable: true, get() { return d.meta; }, set(v) { d.meta = v; } });
+  for (const field of ["teams", "pools", "matches", "pairs", "bracket", "modalites"]) {
+    Object.defineProperty(facade, field, {
+      enumerable: true,
+      get() { return d.divisions[k][field]; },
+      set(v) { d.divisions[k][field] = v; },
+    });
+  }
+  return facade;
+}
+export function divCounts(d) {
+  ensureDivisions(d);
+  const n = (k) => {
+    const x = bindDoc(d, k);
+    const np = pairsOf(x).length;
+    return np || teamsOf(x).length;
+  };
+  return { F: n("F"), M: n("M") };
 }
 
 // ---------- Accès ----------
@@ -37,25 +129,81 @@ export const teamName = (d, id) => (id === BYE ? "exempt" : d.teams[id] ? d.team
 export const shortName = (d, id) => { const t = d.teams[id]; if (!t) return id === BYE ? "exempt" : "—"; return t.short || t.name.split("/")[0].trim() || t.name; };
 export const LETTERS = "ABCDEFGHIJ";
 
-// ---------- Scores ----------
+// ---------- Scores et modalités ----------
+export function asRules(nSetsOrRules) {
+  if (nSetsOrRules && typeof nSetsOrRules === "object") {
+    return {
+      winSets: Number(nSetsOrRules.winSets) === 2 ? 2 : 1,
+      points: Math.max(1, Number(nSetsOrRules.points) || 21),
+      tieBreak: Math.max(1, Number(nSetsOrRules.tieBreak) || 15),
+    };
+  }
+  const n = Number(nSetsOrRules) || 1;
+  return { winSets: n === 3 || n === 2 ? 2 : 1, points: 21, tieBreak: 15 };
+}
+export function effectiveRules(d) {
+  const base = { ...defaultRules(d && d.meta && d.meta.sets), ...((d && d.meta && d.meta.rules) || {}) };
+  const local = (d && d.modalites) || {};
+  if (local.useTournament !== false) return { ...base, ...pickOverrides(local), useTournament: true };
+  return { ...defaultRules(), ...local, useTournament: false };
+}
+function pickOverrides(local) {
+  const out = {};
+  for (const k of Object.keys(defaultRules())) {
+    if (k === "useTournament") continue;
+    if (local[k] != null && local[k] !== "") out[k] = local[k];
+  }
+  return out;
+}
+export function rulesOf(d, phase = "pool") {
+  const m = effectiveRules(d);
+  if (phase === "finals") return asRules({ winSets: m.winSetsFinals, points: m.pointsFinals, tieBreak: m.tieBreak });
+  if (phase === "bracket") return asRules({ winSets: m.winSetsBracket, points: m.pointsBracket, tieBreak: m.tieBreak });
+  return asRules({ winSets: m.winSetsPool, points: m.pointsPool, tieBreak: m.tieBreak });
+}
+export function setSlots(rules) { return asRules(rules).winSets >= 2 ? 3 : 1; }
+export function setTarget(rules, i) {
+  const r = asRules(rules);
+  return r.winSets >= 2 && i === 2 ? r.tieBreak : r.points;
+}
+
 // sets : [[a,b], ...] ; forfeit : "A" | "B" (équipe forfait)
-export function scoreOf(sets, forfeit, nSets = 1) {
+// nSetsOrRules : 1 | 3 (ancien format) ou { winSets, points, tieBreak }
+export function scoreOf(sets, forfeit, nSetsOrRules = 1) {
+  const rules = asRules(nSetsOrRules);
+  const need = rules.winSets;
   if (forfeit === "A" || forfeit === "B") {
-    const need = nSets === 1 ? 1 : 2;
     const w = forfeit === "A" ? "B" : "A";
-    const pts = 21 * need;
-    return { setsA: w === "A" ? need : 0, setsB: w === "B" ? need : 0, ptsA: w === "A" ? pts : 0, ptsB: w === "B" ? pts : 0, winner: w, forfeit };
+    const pts = rules.points * need;
+    return { setsA: w === "A" ? need : 0, setsB: w === "B" ? need : 0, ptsA: w === "A" ? pts : 0, ptsB: w === "B" ? pts : 0, winner: w, forfeit, rules };
   }
   if (!Array.isArray(sets)) return null;
   let sa = 0, sb = 0, pa = 0, pb = 0, n = 0;
-  for (const s of sets) {
+  for (let i = 0; i < sets.length; i++) {
+    const s = sets[i];
     if (!Array.isArray(s) || s[0] === "" || s[1] === "" || s[0] == null || s[1] == null) continue;
     const a = Number(s[0]), b = Number(s[1]);
     if (!Number.isFinite(a) || !Number.isFinite(b) || a === b) continue;
+    const target = setTarget(rules, i);
+    // Un set compte dès qu'il y a un vainqueur ; on signale s'il n'atteint pas la cible, mais on l'accepte (23-21, etc.).
     n++; pa += a; pb += b; a > b ? sa++ : sb++;
+    if (sa >= need || sb >= need) break;
   }
-  if (!n || sa === sb) return null;
-  return { setsA: sa, setsB: sb, ptsA: pa, ptsB: pb, winner: sa > sb ? "A" : "B", forfeit: null };
+  if (sa < need && sb < need) return null;
+  if (sa === sb) return null;
+  return { setsA: sa, setsB: sb, ptsA: pa, ptsB: pb, winner: sa > sb ? "A" : "B", forfeit: null, rules };
+}
+export function scoreHint(sets, nSetsOrRules) {
+  const rules = asRules(nSetsOrRules);
+  const issues = [];
+  (sets || []).forEach((s, i) => {
+    if (!Array.isArray(s) || s[0] === "" || s[1] === "" || s[0] == null || s[1] == null) return;
+    const a = Number(s[0]), b = Number(s[1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a === b) return;
+    const target = setTarget(rules, i);
+    if (Math.max(a, b) < target) issues.push(`Set ${i + 1} : la cible est ${target} points`);
+  });
+  return issues;
 }
 export const fmtSets = (sets) => (sets || []).filter((s) => s && s[0] !== "" && s[1] !== "" && s[0] != null && s[1] != null).map((s) => `${s[0]}-${s[1]}`).join(", ");
 
@@ -82,32 +230,56 @@ export function rankPool(d, pid) {
   teams.forEach((t) => (st[t.id] = blankStat(t)));
   for (const m of poolMatches(d, pid)) {
     if (!st[m.a] || !st[m.b]) continue;
-    const sc = scoreOf(m.s, m.forfeit, d.meta.sets);
+    const sc = scoreOf(m.s, m.forfeit, rulesOf(d, "pool"));
     if (!sc) continue;
     addGame(st, m.a, m.b, sc, `${fmtSets(m.s) || "forfait"} c. ${shortName(d, sc.winner === "A" ? m.b : m.a)}`);
     games.push({ a: m.a, b: m.b, w: sc.winner === "A" ? m.a : m.b });
   }
-  const list = Object.values(st).map(finish).sort((x, y) => y.wins - x.wins || cmp(y.ratio, x.ratio));
+  const order = (effectiveRules(d).tiebreak || ["wins", "ratio", "h2h", "pf"]).filter((k) => TIEBREAK_OPTS.some((o) => o.id === k));
+  const metric = (s, key, h) => {
+    if (key === "wins") return s.wins;
+    if (key === "ratio") return s.ratio;
+    if (key === "pf") return s.pf;
+    if (key === "diff") return s.diff;
+    if (key === "sets") return s.sw - s.sl;
+    if (key === "h2h") return h[s.id] || 0;
+    return 0;
+  };
+  const h2hOf = (grp) => {
+    const ids = new Set(grp.map((g) => g.id)), h = {};
+    grp.forEach((g) => (h[g.id] = 0));
+    games.forEach((g) => { if (ids.has(g.a) && ids.has(g.b)) h[g.w]++; });
+    return h;
+  };
+  const sortGrp = (grp, keys) => {
+    const h = h2hOf(grp);
+    grp.sort((x, y) => {
+      for (const k of keys) { const c = cmp(metric(y, k, h), metric(x, k, h)); if (c) return c; }
+      return x.name.localeCompare(y.name);
+    });
+  };
+  const list = Object.values(st).map(finish);
+  sortGrp(list, order.filter((k) => k !== "h2h"));
   const out = [];
   for (let i = 0; i < list.length;) {
     let j = i + 1;
-    while (j < list.length && list[j].wins === list[i].wins && list[j].ratio === list[i].ratio) j++;
+    const same = (a, b) => order.filter((k) => k !== "h2h").every((k) => metric(a, k, {}) === metric(b, k, {}));
+    while (j < list.length && same(list[j], list[i])) j++;
     const grp = list.slice(i, j);
-    if (grp.length > 1) {
-      const ids = new Set(grp.map((g) => g.id)), h = {};
-      grp.forEach((g) => (h[g.id] = 0));
-      games.forEach((g) => { if (ids.has(g.a) && ids.has(g.b)) h[g.w]++; });
-      grp.sort((x, y) => h[y.id] - h[x.id] || y.pf - x.pf || x.name.localeCompare(y.name));
-    }
+    if (grp.length > 1) sortGrp(grp, order);
     out.push(...grp); i = j;
   }
   return out.map((s, i) => ({ ...s, rank: i + 1 }));
 }
-export const poolDone = (d, pid) => poolMatches(d, pid).every((m) => scoreOf(m.s, m.forfeit, d.meta.sets));
+export const poolDone = (d, pid) => poolMatches(d, pid).every((m) => scoreOf(m.s, m.forfeit, rulesOf(d, "pool")));
 
 // Têtes de série : tous les 1ers de poule, puis tous les 2es, etc. (départage : % victoires, ratio, points marqués)
 export function crossPoolOrder(d) {
-  const pools = poolsOf(d).map((p) => rankPool(d, p.id));
+  const q = Number(effectiveRules(d).qualifiers) || 0;
+  const pools = poolsOf(d).map((p) => {
+    const r = rankPool(d, p.id);
+    return q > 0 ? r.slice(0, q) : r;
+  });
   const out = [], maxLen = Math.max(0, ...pools.map((p) => p.length));
   for (let pos = 0; pos < maxLen; pos++) {
     const tier = pools.map((p) => p[pos]).filter(Boolean);
@@ -329,7 +501,8 @@ export function resolveBracket(d) {
       else if (a === BYE || b === BYE) Object.assign(o, { winner: a === BYE ? b : a, loser: BYE, status: "bye" });
       else {
         const r = results[m];
-        const sc = r && r.a === a && r.b === b ? scoreOf(r.s, r.forfeit, d.meta.sets) : null;
+        const phase = (spec.demi.includes(m) || m === spec.finale || m === spec.third) ? "finals" : "bracket";
+        const sc = r && r.a === a && r.b === b ? scoreOf(r.s, r.forfeit, rulesOf(d, phase)) : null;
         if (sc) Object.assign(o, { winner: sc.winner === "A" ? a : b, loser: sc.winner === "A" ? b : a, status: "done", s: r.s, forfeit: r.forfeit || null, sc });
         else o.status = "ready";
       }
@@ -358,7 +531,7 @@ export function overallStats(d) {
   const st = {};
   teamsOf(d).forEach((t) => (st[t.id] = blankStat(t)));
   for (const p of poolsOf(d)) for (const m of poolMatches(d, p.id)) {
-    const sc = scoreOf(m.s, m.forfeit, d.meta.sets);
+    const sc = scoreOf(m.s, m.forfeit, rulesOf(d, "pool"));
     if (sc && st[m.a] && st[m.b]) addGame(st, m.a, m.b, sc, `${fmtSets(m.s) || "forfait"} (poule ${p.name})`);
   }
   const br = resolveBracket(d);

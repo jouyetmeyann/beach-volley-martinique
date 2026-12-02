@@ -4,17 +4,15 @@ import { seedDatabase } from "./joueurs-seed.mjs";
 const $app = document.getElementById("app");
 const $sheet = document.getElementById("sheet");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const VER = "v7";
-const PREV_VERS = ["v6", "v5"];
+const VER = "v8";
+const PREV_VERS = ["v7", "v6", "v5"];
 const IDX = `lmbv:${VER}:index`, KEY = (id) => `lmbv:${VER}:t:${id}`, PDB = `lmbv:${VER}:players`;
 const CODE_KEY = "lmbv:organiser-code";
 const readJson = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 function normalizeDoc(d) {
   if (!d) return d;
-  if (!d.pairs) d.pairs = {};
-  if (!d.bracket) d.bracket = { seeds: [], results: {}, info: {}, nTeams: null, size: null };
-  if (!("nTeams" in d.bracket)) d.bracket.nTeams = null;
-  if (!("size" in d.bracket)) d.bracket.size = null;
+  C.ensureDivisions(d);
+  d.version = 8;
   return d;
 }
 
@@ -43,7 +41,8 @@ const store = {
     doc.meta.updated = Date.now();
     localStorage.setItem(KEY(doc.id), JSON.stringify(doc));
     const idx = store.index().filter((x) => x.id !== doc.id);
-    idx.push({ id: doc.id, name: doc.meta.name, category: doc.meta.category, date: doc.meta.date, updated: doc.meta.updated, teams: Object.keys(doc.teams).length });
+    const counts = C.divCounts(doc);
+    idx.push({ id: doc.id, name: doc.meta.name, category: "Masculin / Féminin", date: doc.meta.date, updated: doc.meta.updated, teams: counts.F + counts.M, teamsF: counts.F, teamsM: counts.M });
     localStorage.setItem(IDX, JSON.stringify(idx));
   },
   remove(id) { localStorage.removeItem(KEY(id)); localStorage.setItem(IDX, JSON.stringify(store.index().filter((x) => x.id !== id))); },
@@ -51,7 +50,7 @@ const store = {
     const keys = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (k.startsWith("lmbv:") || k === "bv-martinique")) keys.push(k);
+      if (k && k !== CODE_KEY && (k.startsWith("lmbv:") || k === "bv-martinique")) keys.push(k);
     }
     keys.forEach((k) => localStorage.removeItem(k));
   },
@@ -67,7 +66,7 @@ const annuaire = {
         const db = JSON.parse(raw);
         if (db && typeof db.players === "object") {
           if (db.pairs) { delete db.pairs; this.save(db); }
-          return db;
+          return this.clean(db);
         }
       }
     } catch {}
@@ -84,6 +83,16 @@ const annuaire = {
     return db;
   },
   save(db) { localStorage.setItem(PDB, JSON.stringify(db)); },
+  clean(db) {
+    if (!db || !db.players) return db;
+    let changed = false;
+    if (db.players["f-valurta-partenaire"]) { delete db.players["f-valurta-partenaire"]; changed = true; }
+    for (const p of Object.values(db.players)) {
+      if (p && p.flag) { p.flag = ""; changed = true; }
+    }
+    if (changed) this.save(db);
+    return db;
+  },
 };
 const personName = (p) => {
   if (!p) return "—";
@@ -189,20 +198,152 @@ function filterAnnuaire(q) {
 
 let doc = null;          // tournoi ouvert
 let readOnly = false;    // vue publique
-let ui = { tab: "inscriptions", zoom: 1, armed: null, print: null, savedAt: 0, openPath: null, editPair: null };
+let ui = { tab: "inscriptions", div: "M", zoom: 1, armed: null, print: null, savedAt: 0, openPath: null, editPair: null, confirm: null };
+let undoStack = [];
 
-function commit(fn, opts = {}) {
-  if (readOnly || !doc) return;
-  fn(doc);
+function cur(d = doc, key = ui.div) {
+  if (!d) return null;
+  return C.bindDoc(d, key || "M");
+}
+function pushUndo(label) {
+  if (!doc) return;
+  undoStack.push({ label: label || "Modification", snap: JSON.parse(JSON.stringify(doc)), at: Date.now() });
+  if (undoStack.length > 12) undoStack.shift();
+}
+function undoLast() {
+  const u = undoStack.pop();
+  if (!u || !doc) return toast("Rien à annuler");
+  const snap = u.snap;
+  Object.keys(doc).forEach((k) => delete doc[k]);
+  Object.assign(doc, snap);
   store.save(doc);
   ui.savedAt = Date.now();
   schedulePush();
+  toast("Modification annulée");
+  render();
+}
+function commit(fn, opts = {}) {
+  if (readOnly || !doc) return;
+  if (opts.undo) pushUndo(opts.undo);
+  fn(cur());
+  store.save(doc);
+  ui.savedAt = Date.now();
+  schedulePush();
+  if (opts.undo) toast(opts.undo + " — enregistré", { label: "Annuler", fn: undoLast });
   if (!opts.silent) render();
   else updateSaveBadge();
 }
-function toast(msg) {
-  const t = document.createElement("div"); t.className = "toast"; t.textContent = msg; document.body.appendChild(t);
-  setTimeout(() => t.remove(), 2200);
+function toast(msg, act) {
+  const t = document.createElement("div"); t.className = "toast";
+  t.append(document.createTextNode(msg));
+  if (act && act.fn) {
+    const b = document.createElement("button");
+    b.className = "toast-act";
+    b.type = "button";
+    b.textContent = act.label || "Annuler";
+    b.addEventListener("click", () => { t.remove(); act.fn(); });
+    t.appendChild(b);
+    setTimeout(() => t.remove(), 8000);
+  } else {
+    setTimeout(() => t.remove(), 2200);
+  }
+  document.body.appendChild(t);
+}
+function tabUrl(tab = ui.tab, div = ui.div) {
+  if (ui.page === "live" && doc) return `/live/${doc.id}#/${tab}/${div}`;
+  if (readOnly && location.hash.startsWith("#/r/")) return location.hash.replace(/^(#\/r\/[^/]+).*/, `$1/${tab}/${div}`);
+  return `#/t/${doc.id}/${tab}/${div}`;
+}
+function formatRules(d, phase = "pool") {
+  const r = C.rulesOf(d, phase);
+  return r.winSets === 2 ? `2 sets gagnants de ${r.points} pts, 3e set en ${r.tieBreak} pts` : `1 set de ${r.points} points`;
+}
+function hasProgress(d = cur()) {
+  if (!d) return false;
+  const poolPlayed = Object.values(d.matches || {}).some((m) => C.scoreOf(m.s, m.forfeit, C.rulesOf(d, "pool")));
+  const brPlayed = Object.values((d.bracket && d.bracket.results) || {}).some((r) => r && (r.s || r.forfeit));
+  return poolPlayed || brPlayed;
+}
+function pairKey(a, b) { return [a, b].sort().join("\0"); }
+function harvestBracketResults(d) {
+  const map = {};
+  for (const r of Object.values((d.bracket && d.bracket.results) || {})) {
+    if (r && r.a && r.b && r.a !== C.BYE && r.b !== C.BYE && (r.s || r.forfeit)) map[pairKey(r.a, r.b)] = r;
+  }
+  return map;
+}
+function resizeBracketPreserving(d) {
+  const kept = harvestBracketResults(d);
+  const size = C.sizeOf(d);
+  const seeds = (d.bracket.seeds || []).filter((s) => s && d.teams[s]);
+  d.bracket.seeds = Array.from({ length: size }, (_, i) => seeds[i] || null);
+  const next = {};
+  const br = C.resolveBracket(d);
+  for (const m of br.spec.ORDER) {
+    const r = br.res[m];
+    if (r.a && r.b && r.a !== C.BYE && r.b !== C.BYE) {
+      const prev = kept[pairKey(r.a, r.b)];
+      if (prev) next[m] = { a: r.a, b: r.b, s: prev.s, forfeit: prev.forfeit };
+    }
+  }
+  const dropped = Object.keys(kept).length - Object.keys(next).length;
+  d.bracket.results = next;
+  return { kept: Object.keys(next).length, dropped: Math.max(0, dropped), size };
+}
+function removeTeamAndResize(d, teamId) {
+  const t = d.teams[teamId];
+  if (t && t.pairId) deleteInscription(d, t.pairId);
+  else if (t) {
+    delete d.teams[teamId];
+    for (const [mid, m] of Object.entries(d.matches || {})) if (m.a === teamId || m.b === teamId) delete d.matches[mid];
+    d.bracket.seeds = (d.bracket.seeds || []).map((s) => (s === teamId ? null : s));
+  }
+  const n = C.pairsOf(d).length || C.teamsOf(d).length;
+  if (d.bracket.nTeams && d.bracket.nTeams > n) d.bracket.nTeams = n || null;
+  return resizeBracketPreserving(d);
+}
+function previewTeamRemoval(teamId) {
+  const d = cur();
+  const team = d.teams[teamId];
+  if (!team) return;
+  const oldSize = C.sizeOf(d);
+  const oldN = C.nTeamsOf(d);
+  const poolMs = Object.values(d.matches || {}).filter((m) => m.a === teamId || m.b === teamId);
+  const poolPlayed = poolMs.filter((m) => C.scoreOf(m.s, m.forfeit, C.rulesOf(d, "pool"))).length;
+  const br = C.resolveBracket(d);
+  const brInvolving = br.spec.ORDER.filter((m) => {
+    const r = br.res[m];
+    return r && (r.a === teamId || r.b === teamId) && r.status === "done";
+  }).length;
+  const cloneRaw = JSON.parse(JSON.stringify(doc));
+  const x = C.bindDoc(cloneRaw, ui.div);
+  const resized = removeTeamAndResize(x, teamId);
+  const lines = [
+    `<b>${esc(team.name)}</b> sera retirée du tableau ${esc(C.divLabel(ui.div))}.`,
+    `Équipes : ${oldN} → ${C.nTeamsOf(x)}. Tableau : ${oldSize} → ${C.sizeOf(x)} places (exemptions réattribuées automatiquement).`,
+  ];
+  if (poolMs.length) lines.push(`${poolMs.length} match${poolMs.length > 1 ? "s" : ""} de poule contre cette équipe ${poolPlayed ? `(dont ${poolPlayed} déjà joué${poolPlayed > 1 ? "s" : ""}) ` : ""}seront retirés. Les autres résultats de poule sont conservés.`);
+  if (resized.kept || resized.dropped || brInvolving) {
+    lines.push(`Résultats du tableau : ${resized.kept} conservé${resized.kept > 1 ? "s" : ""} (mêmes adversaires), ${resized.dropped + brInvolving} ne pourr${resized.dropped + brInvolving > 1 ? "ont" : "a"} pas l'être.`);
+  } else {
+    lines.push("Aucun résultat de tableau à préserver.");
+  }
+  ui.confirm = {
+    title: "Retirer cette équipe ?",
+    lines,
+    ok: "Confirmer le retrait",
+    apply: () => commit((view) => { removeTeamAndResize(view, teamId); ui.editPair = null; }, { undo: "Retrait d'équipe" }),
+  };
+  render();
+}
+function confirmBox() {
+  const c = ui.confirm;
+  if (!c) return "";
+  return `<div class="confirm-overlay" role="dialog" aria-modal="true"><div class="card confirm-box">
+    <h2>${esc(c.title)}</h2>
+    <ul class="preview-list">${c.lines.map((l) => `<li>${l}</li>`).join("")}</ul>
+    <div class="row mt"><button class="b sec" type="button" data-act="confirm-cancel">Annuler</button><button class="b danger" type="button" data-act="confirm-ok">${esc(c.ok || "Confirmer")}</button></div>
+  </div></div>`;
 }
 
 // ---------------- Direct en ligne (Function + Blobs) ----------------
@@ -257,13 +398,15 @@ function parseRoute() {
   const q = new URLSearchParams(location.search);
   if (path === "/live" || path.startsWith("/live/")) {
     const parts = path.split("/").filter(Boolean);
-    const tabCand = (hash.split("/")[0] || "").replace(/^#/, "");
-    const tab = ["poules", "tableau", "classement", "documents"].includes(tabCand) ? tabCand : "poules";
-    return { kind: "live", id: parts[1] || "", tab };
+    const hp = hash.split("/").filter(Boolean);
+    const tabCand = (hp[0] || "").replace(/^#/, "");
+    const tab = ["poules", "tableau", "classement", "documents", "modalites", "reglement"].includes(tabCand) ? tabCand : "poules";
+    const div = hp[1] === "F" || hp[1] === "M" ? hp[1] : "";
+    return { kind: "live", id: parts[1] || "", tab, div };
   }
-  if (q.has("live")) return { kind: "live", id: q.get("live") || "", tab: "poules" };
-  const [kind, a, b] = hash.split("/");
-  return { kind: kind || "home", a, b };
+  if (q.has("live")) return { kind: "live", id: q.get("live") || "", tab: "poules", div: "" };
+  const [kind, a, b, c] = hash.split("/");
+  return { kind: kind || "home", a, b, div: c === "F" || c === "M" ? c : "" };
 }
 
 // ---------------- Lien public (données compressées dans l'adresse) ----------------
@@ -287,7 +430,7 @@ async function route() {
   ui.print = null; closeSheet();
   const r = parseRoute();
   if (r.kind === "live") {
-    readOnly = true; ui.page = "live"; ui.tab = r.tab || "poules"; ui.liveId = r.id;
+    readOnly = true; ui.page = "live"; ui.tab = r.tab || "poules"; ui.liveId = r.id; if (r.div) ui.div = r.div;
     if (!r.id) {
       doc = null;
       try { const { ok, data } = await api(""); ui.liveList = ok ? (data.tournaments || []) : []; }
@@ -314,6 +457,13 @@ async function route() {
     const d = store.load(r.a);
     if (!d) { location.hash = "#/"; return; }
     doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = r.b || ui.tab || "inscriptions";
+    if (r.div) ui.div = r.div;
+    else {
+      const c = C.divCounts(d);
+      if (c.F && !c.M) ui.div = "F";
+      else if (c.M && !c.F) ui.div = "M";
+      else ui.div = ui.div === "F" ? "F" : "M";
+    }
     if (getCode()) {
       try {
         const { ok, data } = await api("/" + encodeURIComponent(d.id));
@@ -323,7 +473,7 @@ async function route() {
       } catch { ui.cloud = "offline"; }
     }
   } else if (r.kind === "r" && r.a) {
-    try { doc = await decodeDoc(r.a); readOnly = true; ui.page = "public"; ui.tab = ["poules", "tableau", "classement", "documents"].includes(r.b) ? r.b : "classement"; }
+    try { doc = normalizeDoc(await decodeDoc(r.a)); readOnly = true; ui.page = "public"; ui.tab = ["poules", "tableau", "classement", "documents", "reglement"].includes(r.b) ? r.b : "classement"; if (r.div) ui.div = r.div; }
     catch { doc = null; readOnly = true; $app.innerHTML = `<main class="wrap"><div class="card"><h2>Lien invalide</h2><p>Ce lien de résultats est incomplet. Demande un nouveau lien à l'organisation.</p></div></main>`; return; }
   } else if (r.kind === "joueurs") {
     doc = null; readOnly = false; ui.page = "joueurs";
@@ -344,6 +494,7 @@ function render() {
   else if (ui.page === "live" && !doc) $app.innerHTML = renderLiveList();
   else if (!doc) $app.innerHTML = renderHome();
   else $app.innerHTML = renderTournament();
+  if (ui.confirm) $app.insertAdjacentHTML("beforeend", confirmBox());
   if (fsel) { const f = document.querySelector(fsel); if (f) f.focus({ preventScroll: true }); }
   keep.forEach(([k, l, t]) => { const el = document.querySelector(`[data-keep-scroll="${k}"]`); if (el) { el.scrollLeft = l; el.scrollTop = t; } });
 }
@@ -363,6 +514,34 @@ function saveBadge() {
 }
 const catClass = (c) => (c === "Masculin" ? "H" : c === "Mixte" ? "M" : "F");
 const fmtDate = (s) => { if (!s) return ""; const d = new Date(s + "T12:00:00"); return isNaN(d) ? s : d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }); };
+function tourneyBadges(t) {
+  if (t.teamsF != null || t.teamsM != null) {
+    return `<span class="badge F">F ${t.teamsF || 0}</span> <span class="badge H">M ${t.teamsM || 0}</span>`;
+  }
+  if (t.category && t.category !== "Masculin / Féminin") return `<span class="badge ${catClass(t.category)}">${esc(t.category)}</span>`;
+  return `<span class="badge H">H / F</span>`;
+}
+function tourneyTeamsLabel(t) {
+  if (t.teamsF != null || t.teamsM != null) return `${t.teamsF || 0} F · ${t.teamsM || 0} M`;
+  return `${t.teams || 0} équipes`;
+}
+function divSwitcher() {
+  const c = C.divCounts(doc);
+  return `<div class="div-switch" role="tablist" aria-label="Tableau féminin ou masculin">
+    <button type="button" data-act="div" data-v="F" class="${ui.div === "F" ? "on" : ""}" aria-selected="${ui.div === "F"}">Féminin <span class="n">${c.F}</span></button>
+    <button type="button" data-act="div" data-v="M" class="${ui.div === "M" ? "on" : ""}" aria-selected="${ui.div === "M"}">Masculin <span class="n">${c.M}</span></button>
+  </div>
+  <p class="div-sum muted small">${divSummary()}</p>`;
+}
+function divSummary() {
+  const c = C.divCounts(doc);
+  return ["F", "M"].map((k) => {
+    const x = cur(doc, k);
+    const n = c[k];
+    const np = C.poolsOf(x).length;
+    return `${C.divLabel(k)} : ${n} équipe${n > 1 ? "s" : ""}${np ? `, ${np} poule${np > 1 ? "s" : ""}` : ""}, tableau à ${C.sizeOf(x)}`;
+  }).join(" · ");
+}
 
 function renderHome() {
   const list = store.index().sort((a, b) => (b.updated || 0) - (a.updated || 0));
@@ -373,19 +552,18 @@ function renderHome() {
   <main class="wrap">
     <div class="home-grid">
       <div class="card"><h2>Mes tournois</h2>
-        ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/inscriptions"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))} · ${t.teams || 0} équipes</span></span><span class="chev">›</span></a>`).join("")}</div>`
+        ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/inscriptions"><span><b>${esc(t.name || "Sans nom")}</b> ${tourneyBadges(t)}<br><span class="muted">${esc(fmtDate(t.date))} · ${tourneyTeamsLabel(t)}</span></span><span class="chev">›</span></a>`).join("")}</div>`
           : `<p class="muted">Aucun tournoi pour l'instant. Les champs ci-contre sont vides : remplis-les pour en créer un.</p>`}
-        <p class="muted small">Chaque catégorie (féminin, masculin) est un tournoi à part. Sauvegarde automatique sur cet appareil, et en ligne si le code organisateur est enregistré.</p>
+        <p class="muted small">Un tournoi contient les tableaux féminin et masculin, menés en même temps. Sauvegarde automatique sur cet appareil, et en ligne si le code organisateur est enregistré.</p>
         <div class="row mt">${armBtn("wipeall", "Nouveau tournoi / Tout effacer", "Tout effacer sur cet appareil ?")}</div>
         <p class="muted small">Efface tous les tournois et scores de cet appareil. L'annuaire officiel des joueuses et joueurs du 22 novembre sera rechargé (les modifications faites à l'annuaire seront aussi perdues).</p>
       </div>
       <div class="card"><h2>Nouveau tournoi</h2>
         <form data-form="create">
           <label class="f">Nom du tournoi</label><input name="name" required placeholder="Nom du tournoi" value="">
-          <div class="two"><div><label class="f">Catégorie</label><select name="category" required><option value="" selected disabled>Choisir…</option>${C.CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join("")}</select></div>
-          <div><label class="f">Date</label><input name="date" type="date" value=""></div></div>
-          <label class="f">Lieu</label><input name="place" placeholder="Lieu" value="">
-          <label class="f">Format des matchs</label><select name="sets" required><option value="" selected disabled>Choisir…</option><option value="1">1 set de 21 points</option><option value="3">2 sets gagnants de 21 (3e set en 15)</option></select>
+          <div class="two"><div><label class="f">Date</label><input name="date" type="date" value=""></div>
+          <div><label class="f">Lieu</label><input name="place" placeholder="Lieu" value=""></div></div>
+          <label class="f">Format par défaut (modifiable ensuite pour chaque tableau)</label><select name="sets"><option value="1" selected>1 set de 21 points</option><option value="3">2 sets gagnants de 21 (3e set en 15)</option></select>
           <div class="row mt"><button class="b" type="submit">Créer le tournoi</button></div>
         </form>
         <hr><h3>Annuaire</h3>
@@ -415,7 +593,7 @@ function renderLiveList() {
     <div class="card">
       <p class="live-kicker">Beach-volley · Martinique</p>
       <h2>Tournois en cours</h2>
-      ${list.length ? `<div class="tlist">${list.map((t) => `<a href="/live/${esc(t.id)}"><span><b>${esc(t.name || "Sans nom")}</b> <span class="badge ${catClass(t.category)}">${esc(t.category)}</span><br><span class="muted">${esc(fmtDate(t.date))}${t.place ? " · " + esc(t.place) : ""}</span></span><span class="chev">›</span></a>`).join("")}</div>`
+      ${list.length ? `<div class="tlist">${list.map((t) => `<a href="/live/${esc(t.id)}"><span><b>${esc(t.name || "Sans nom")}</b> ${tourneyBadges(t)}<br><span class="muted">${esc(fmtDate(t.date))}${t.place ? " · " + esc(t.place) : ""}</span></span><span class="chev">›</span></a>`).join("")}</div>`
         : `<p class="muted">Aucun tournoi n'est publié en direct pour le moment.</p>`}
     </div>
   </main>`;
@@ -450,12 +628,13 @@ function inscriptionLabel(db, p) {
   const b = p.nameB || personName(db.players[p.b]);
   return `${a} / ${b}`;
 }
-function lastTournamentWithPairs(exceptId, category) {
+function lastTournamentWithPairs(exceptId, div) {
   const list = store.index().filter((t) => t.id !== exceptId).sort((a, b) => (b.updated || 0) - (a.updated || 0));
-  const tryDocs = [...list.filter((t) => t.category === category), ...list.filter((t) => t.category !== category)];
-  for (const t of tryDocs) {
+  for (const t of list) {
     const d = store.load(t.id);
-    if (d && C.pairsOf(d).length) return d;
+    if (!d) continue;
+    const x = C.bindDoc(d, div || "M");
+    if (C.pairsOf(x).length) return { raw: d, view: x };
   }
   return null;
 }
@@ -506,23 +685,23 @@ function deleteInscription(d, id) {
 }
 function tabInscriptions() {
   const db = annuaire.load();
-  const pairs = C.pairsOf(doc);
+  const pairs = C.pairsOf(cur());
   const n = pairs.length;
-  const code = catCode(doc.meta.category);
-  const players = Object.values(db.players).filter((p) => !code || p.category === code)
+  const code = ui.div === "M" ? "M" : "F";
+  const players = Object.values(db.players).filter((p) => p.category === code)
     .sort((a, b) => (a.nom || "ÿ").localeCompare(b.nom || "ÿ", "fr") || (a.prenom || "").localeCompare(b.prenom || "", "fr"));
   const used = new Set();
   pairs.forEach((p) => { used.add(p.a); used.add(p.b); });
-  const editing = ui.editPair && doc.pairs[ui.editPair] ? doc.pairs[ui.editPair] : null;
+  const editing = ui.editPair && cur().pairs[ui.editPair] ? cur().pairs[ui.editPair] : null;
   if (editing) { used.delete(editing.a); used.delete(editing.b); }
   const unpaired = players.filter((p) => !used.has(p.id) && !(editing && (p.id === editing.a || p.id === editing.b))).length;
   // recount unpaired among all category players not in a pair (including those reserved by the form)
-  const trulyUnpaired = players.filter((p) => !C.pairsOf(doc).some((x) => x.a === p.id || x.b === p.id)).length;
+  const trulyUnpaired = players.filter((p) => !C.pairsOf(cur()).some((x) => x.a === p.id || x.b === p.id)).length;
   const opts = (except) => players.map((p) => ({
     value: p.id, label: personName(p), search: playerSearch(p),
     disabled: used.has(p.id) && p.id !== except,
   }));
-  const prev = lastTournamentWithPairs(doc.id, doc.meta.category);
+  const prev = lastTournamentWithPairs(doc.id, ui.div);
   const row = (p, i) => {
     const lab = inscriptionLabel(db, p);
     const editingThis = ui.editPair === p.id;
@@ -534,7 +713,7 @@ function tabInscriptions() {
   const formTitle = editing ? "Modifier la paire" : "Composer une paire";
   return `
   <div class="cols">
-  <div class="card"><h2>Inscriptions / Composer les paires</h2>
+  <div class="card"><h2>Inscriptions / Composer les paires · ${esc(C.divLabel(ui.div))}</h2>
     <p class="insc-count"><b>${n}</b> paire${n > 1 ? "s" : ""} inscrite${n > 1 ? "s" : ""}</p>
     <p class="muted small">${players.length ? `${trulyUnpaired} joueur·euse${trulyUnpaired > 1 ? "s" : ""} encore sans paire dans cette catégorie.` : "Ajoute des personnes dans l'annuaire pour les inscrire."}
       ${n ? ` Ce nombre sert automatiquement de « Nombre d'équipes » pour le tableau (${C.autoSizeFor(n) } places, ajustable dans l'onglet Tableau).` : ""}</p>
@@ -550,15 +729,15 @@ function tabInscriptions() {
       </div>
     </form>
     ${prev ? `<div class="row mt">${armBtn("reuse-pairs", "Reprendre les paires du dernier tournoi", n ? "Remplacer les paires actuelles ?" : "Reprendre ces paires ?")}</div>
-      <p class="muted small">Part de ${esc(prev.meta.name || "Sans nom")} (${esc(prev.meta.category)}, ${C.pairsOf(prev).length} paires). Rien n'est copié tant que tu ne cliques pas.</p>` : `<p class="muted small">Tu pourras reprendre les paires d'un tournoi précédent une fois qu'un autre tournoi aura des inscriptions.</p>`}
+      <p class="muted small">Part de ${esc(prev.raw.meta.name || "Sans nom")} (${esc(C.divLabel(ui.div))}, ${C.pairsOf(prev.view).length} paires). Rien n'est copié tant que tu ne cliques pas.</p>` : `<p class="muted small">Tu pourras reprendre les paires d'un tournoi précédent une fois qu'un autre tournoi aura des inscriptions.</p>`}
     <p class="muted small mt">Les personnes déjà inscrites n'apparaissent plus comme choix libre. Une même personne ne peut pas être dans deux paires de ce tournoi.</p>`}
   </div>
   </div>`;
 }
 
-const TABS = [["inscriptions", "Inscriptions"], ["equipes", "Équipes"], ["poules", "Poules"], ["tableau", "Tableau"], ["classement", "Classement"], ["documents", "Documents"]];
+const TABS = [["inscriptions", "Inscriptions"], ["equipes", "Équipes"], ["poules", "Poules"], ["tableau", "Tableau"], ["classement", "Classement"], ["modalites", "Modalités"], ["reglement", "Règlement"], ["documents", "Documents"]];
 function renderTournament() {
-  const tabs = readOnly ? TABS.filter(([k]) => k !== "equipes" && k !== "inscriptions") : TABS;
+  const tabs = readOnly ? TABS.filter(([k]) => !["equipes", "inscriptions", "modalites"].includes(k)) : TABS;
   if (!tabs.find(([k]) => k === ui.tab)) ui.tab = tabs[0][0];
   const m = doc.meta;
   const back = ui.page === "live" ? `<a class="back" href="/live" title="Tournois en direct">‹</a>` : (readOnly ? `<img src="/lmvb-logo.svg" alt="" class="logo">` : `<a class="back" href="#/" title="Mes tournois">‹</a>`);
@@ -566,16 +745,18 @@ function renderTournament() {
   <header class="top"><div class="wrap">
     <div class="top-row">
       ${back}
-      <h1>${esc(m.name || "Tournoi")} <span class="badge ${catClass(m.category)}">${esc(m.category)}</span></h1>
+      <h1>${esc(m.name || "Tournoi")}</h1>
       <span class="savebadge">${saveBadge()}</span>
+      ${!readOnly && undoStack.length ? `<button class="b sm sec" type="button" data-act="undo">Annuler</button>` : ""}
     </div>
-    <div class="sub">${esc(fmtDate(m.date))}${m.place ? " · " + esc(m.place) : ""} · ${m.sets == 3 ? "2 sets gagnants de 21" : "1 set de 21"}</div>
+    <div class="sub">${esc(fmtDate(m.date))}${m.place ? " · " + esc(m.place) : ""} · ${esc(formatRules(cur()))}</div>
+    ${divSwitcher()}
     <nav class="tabs" aria-label="Sections du tournoi">${tabs.map(([k, l]) => `<button data-act="tab" data-v="${k}" class="${ui.tab === k ? "on" : ""}">${l}</button>`).join("")}</nav>
   </div></header>
   <main class="wrap">
     ${ui.page === "live" ? `<div class="banner live-banner"><span class="pulse" aria-hidden="true"></span> Résultats en direct — la page se met à jour toute seule.</div>` : (readOnly ? `<div class="banner">Résultats publiés par l'organisation LMVB — lecture seule.</div>` : "")}
     ${!readOnly && !getCode() ? `<div class="banner">Pour que les participants voient les scores en direct, enregistre le code organisateur depuis l'accueil.</div>` : ""}
-    ${ui.tab === "inscriptions" ? tabInscriptions() : ui.tab === "equipes" ? tabTeams() : ui.tab === "poules" ? tabPools() : ui.tab === "tableau" ? tabBracket() : ui.tab === "classement" ? tabRanking() : tabDocs()}
+    ${ui.tab === "inscriptions" ? tabInscriptions() : ui.tab === "equipes" ? tabTeams() : ui.tab === "poules" ? tabPools() : ui.tab === "tableau" ? tabBracket() : ui.tab === "classement" ? tabRanking() : ui.tab === "modalites" ? tabModalites() : ui.tab === "reglement" ? tabReglement() : tabDocs()}
   </main>`;
 }
 
@@ -585,8 +766,8 @@ function armBtn(key, label, armedLabel, cls = "danger") {
   return `<button class="b sm ${on ? "armed" : cls}" data-act="arm" data-v="${esc(key)}">${on ? armedLabel : label}</button>`;
 }
 function tabTeams() {
-  const m = doc.meta, teams = C.teamsOf(doc), n = teams.length;
-  const nPools = ui.nPools || Math.max(1, Math.round(n / 4));
+  const m = doc.meta, teams = C.teamsOf(cur()), n = teams.length;
+  const nPools = ui.nPools || C.effectiveRules(cur()).nPools || Math.max(1, Math.round(n / (C.effectiveRules(cur()).poolTarget || 4)));
   const mode = ui.mode || "snake";
   const sizes = C.snakePools(teams.map((t) => t.id), nPools, mode).map((p) => p.length);
   const bad = sizes.some((s) => s < 3 || s > 5);
@@ -594,14 +775,13 @@ function tabTeams() {
   <div class="cols">
   <div class="card"><h2>Réglages du tournoi</h2>
     <label class="f">Nom du tournoi</label><input data-ch="meta" data-k="name" value="${esc(m.name)}">
-    <div class="two"><div><label class="f">Catégorie</label><select data-ch="meta" data-k="category">${C.CATEGORIES.map((c) => `<option ${c === m.category ? "selected" : ""}>${c}</option>`).join("")}</select></div>
-    <div><label class="f">Date</label><input type="date" data-ch="meta" data-k="date" value="${esc(m.date)}"></div></div>
-    <label class="f">Lieu</label><input data-ch="meta" data-k="place" value="${esc(m.place)}">
-    <label class="f">Format des matchs</label><select data-ch="meta" data-k="sets"><option value="1" ${m.sets != 3 ? "selected" : ""}>1 set de 21 points</option><option value="3" ${m.sets == 3 ? "selected" : ""}>2 sets gagnants de 21 (3e set en 15)</option></select>
+    <div class="two"><div><label class="f">Date</label><input type="date" data-ch="meta" data-k="date" value="${esc(m.date)}"></div>
+    <div><label class="f">Lieu</label><input data-ch="meta" data-k="place" value="${esc(m.place)}"></div></div>
+    <p class="muted small">Les règles de jeu (points, sets, poules, départages) se règlent dans l'onglet <button type="button" class="linkish" data-act="tab" data-v="modalites">Modalités</button>, pour le tournoi et pour chaque tableau. Tu peux les modifier à tout moment, même en cours de tournoi.</p>
     <div class="row mt">${armBtn("deltour", "Supprimer ce tournoi", "Confirmer la suppression")}</div>
   </div>
   <div class="card"><h2>Équipes (${n})</h2>
-    <p class="muted small">Les équipes viennent de l'onglet <a href="#/t/${esc(doc.id)}/inscriptions">Inscriptions / Composer les paires</a>. L'ordre sert de classement de départ pour le serpentin (meilleure équipe en premier). Utilise ↑ ↓ pour l'ajuster. Tu peux encore ajouter une équipe à la main si besoin.</p>
+    <p class="muted small">Les équipes viennent de l'onglet <a href="#/t/${esc(doc.id)}/inscriptions/${ui.div}">Inscriptions / Composer les paires</a>. L'ordre sert de classement de départ pour le serpentin (meilleure équipe en premier). Utilise ↑ ↓ pour l'ajuster. Tu peux encore ajouter une équipe à la main si besoin.</p>
     <ol class="list teams">${teams.map((t, i) => `<li><span class="num-badge">${i + 1}</span>
       <input class="grow" data-ch="team-name" data-id="${t.id}" value="${esc(t.name)}" aria-label="Nom de l'équipe">
       <button class="icon" data-act="team-up" data-id="${t.id}" ${i === 0 ? "disabled" : ""} aria-label="Monter">↑</button>
@@ -620,19 +800,23 @@ function tabTeams() {
     <p>${n ? `Tailles : ${sizes.map((s, i) => `Poule ${i + 1} : <b>${s}</b>`).join(" · ")}` : "Ajoute d'abord des équipes."}</p>
     ${bad && n ? `<p class="warn">Attention : une poule n'aurait pas entre 3 et 5 équipes. Change le nombre de poules.</p>` : ""}
     <label class="f">Terrains (optionnel, séparés par des virgules, dans l'ordre des poules)</label><input data-ch="courts" value="${esc(ui.courts || "")}" placeholder="Terrains, séparés par une virgule">
-    <div class="row mt">${C.poolsOf(doc).length ? armBtn("genpools", "Générer les poules", "Remplacer les poules actuelles ?", "") : `<button class="b" data-act="genpools" ${!n || bad ? "disabled" : ""}>Générer les poules</button>`}</div>
+    <div class="row mt">${C.poolsOf(cur()).length ? armBtn("genpools", "Générer les poules", "Remplacer les poules actuelles ?", "") : `<button class="b" data-act="genpools" ${!n || bad ? "disabled" : ""}>Générer les poules</button>`}</div>
   </div>
   </div>`;
 }
 
 // ---------- Onglet Poules ----------
-function setInputs(kind, id, sets, nSets, dis) {
-  const rows = nSets == 3 ? 3 : 1;
+function setInputs(kind, id, sets, rules, dis) {
+  const r = C.asRules(rules);
+  const rows = C.setSlots(r);
   let h = "";
   for (let i = 0; i < rows; i++) {
     const s = (sets && sets[i]) || ["", ""];
-    h += `<span class="set"><input class="num" inputmode="numeric" type="number" min="0" max="99" data-ch="${kind}-set" data-id="${id}" data-i="${i}" data-side="0" value="${esc(s[0])}" ${dis ? "disabled" : ""} aria-label="Set ${i + 1} équipe A"><span class="dash">-</span><input class="num" inputmode="numeric" type="number" min="0" max="99" data-ch="${kind}-set" data-id="${id}" data-i="${i}" data-side="1" value="${esc(s[1])}" ${dis ? "disabled" : ""} aria-label="Set ${i + 1} équipe B"></span>`;
+    const target = C.setTarget(r, i);
+    h += `<span class="set"><input class="num" inputmode="numeric" type="number" min="0" max="99" data-ch="${kind}-set" data-id="${id}" data-i="${i}" data-side="0" value="${esc(s[0])}" placeholder="${target}" ${dis ? "disabled" : ""} aria-label="Set ${i + 1} équipe A, cible ${target}"><span class="dash">-</span><input class="num" inputmode="numeric" type="number" min="0" max="99" data-ch="${kind}-set" data-id="${id}" data-i="${i}" data-side="1" value="${esc(s[1])}" placeholder="${target}" ${dis ? "disabled" : ""} aria-label="Set ${i + 1} équipe B, cible ${target}"></span>`;
   }
+  const hints = C.scoreHint(sets, r);
+  if (hints.length) h += `<span class="warn small">${esc(hints.join(" · "))}</span>`;
   return h;
 }
 function rankTable(rows, opts = {}) {
@@ -645,8 +829,8 @@ function fmtScoreSets(m) {
   const s = (m.s || []).filter((x) => x && x[0] !== "" && x[0] != null && x[1] !== "" && x[1] != null);
   return s.length ? s.map((x) => `${x[0]}–${x[1]}`).join("  ") : "–";
 }
-function matchState(m) {
-  if (C.scoreOf(m.s, m.forfeit, doc.meta.sets)) return "done";
+function matchState(m, phase = "pool") {
+  if (C.scoreOf(m.s, m.forfeit, C.rulesOf(cur(), phase))) return "done";
   if (m.live) return "live";
   return "next";
 }
@@ -664,32 +848,39 @@ function boardCard(item) {
     ${act || ""}
   </article>`;
 }
-function liveBoard() {
+function collectBoard(view, key) {
   const items = [];
-  for (const p of C.poolsOf(doc)) {
-    C.poolMatches(doc, p.id).forEach((m) => {
-      const sc = C.scoreOf(m.s, m.forfeit, doc.meta.sets);
+  const tag = C.divLabel(key);
+  const poolR = C.rulesOf(view, "pool");
+  for (const p of C.poolsOf(view)) {
+    C.poolMatches(view, p.id).forEach((m) => {
+      const sc = C.scoreOf(m.s, m.forfeit, poolR);
+      const state = sc ? "done" : (m.live ? "live" : "next");
       items.push({
-        state: matchState(m), a: C.teamName(doc, m.a), b: C.teamName(doc, m.b),
+        state, a: C.teamName(view, m.a), b: C.teamName(view, m.b),
         wa: sc && sc.winner === "A", wb: sc && sc.winner === "B",
-        score: fmtScoreSets(m), label: "Poule " + p.name, court: p.court, time: m.time, order: m.order ?? 0, key: "p-" + m.id,
+        score: fmtScoreSets(m), label: tag + " · Poule " + p.name, court: p.court, time: m.time, order: m.order ?? 0, key: key + "-p-" + m.id, div: key,
       });
     });
   }
-  const br = C.resolveBracket(doc);
+  const br = C.resolveBracket(view);
   for (const mid of br.spec.ORDER) {
     const r = br.res[mid];
     if (r.status !== "ready" && r.status !== "done") continue;
-    const info = (doc.bracket.info || {})[mid] || {};
+    const info = (view.bracket.info || {})[mid] || {};
     const state = r.status === "done" ? "done" : (info.live ? "live" : "next");
     items.push({
-      state, a: C.teamName(doc, r.a), b: C.teamName(doc, r.b),
+      state, a: C.teamName(view, r.a), b: C.teamName(view, r.b),
       wa: r.status === "done" && r.winner === r.a, wb: r.status === "done" && r.winner === r.b,
       score: r.status === "done" ? (r.forfeit ? "forfait" : C.fmtSets(r.s).replace(/-/g, "–").replace(/, /g, "  ") || "–") : "–",
-      label: "M" + mid + (br.spec.STAGE[mid] ? " · " + br.spec.STAGE[mid] : ""), time: info.time, court: info.court,
-      order: 1000 + mid, key: "b-" + mid,
+      label: tag + " · M" + mid + (br.spec.STAGE[mid] ? " · " + br.spec.STAGE[mid] : ""), time: info.time, court: info.court,
+      order: 1000 + mid, key: key + "-b-" + mid, div: key,
     });
   }
+  return items;
+}
+function liveBoard() {
+  const items = ["F", "M"].flatMap((k) => collectBoard(cur(doc, k), k));
   const live = items.filter((x) => x.state === "live");
   const next = items.filter((x) => x.state === "next").slice(0, 8);
   if (!live.length && !next.length) return "";
@@ -699,8 +890,8 @@ function liveBoard() {
   </section>`;
 }
 function tabPools() {
-  const pools = C.poolsOf(doc);
-  const unassigned = C.teamsOf(doc).filter((t) => !t.poolId || !doc.pools[t.poolId]);
+  const pools = C.poolsOf(cur());
+  const unassigned = C.teamsOf(cur()).filter((t) => !t.poolId || !cur().pools[t.poolId]);
   return `
   ${liveBoard()}
   ${!readOnly && unassigned.length ? `<div class="banner">${unassigned.length} équipe(s) sans poule : ${unassigned.map((t) => esc(t.name)).join(", ")}.</div>` : ""}
@@ -709,9 +900,9 @@ function tabPools() {
   ${readOnly ? "" : `<div class="card"><form data-form="addpool" class="row"><input class="grow" name="name" placeholder="Nom de la poule" required><input name="court" placeholder="Terrain" style="max-width:8rem"><button class="b">Ajouter une poule</button></form></div>`}`;
 }
 function poolCard(p, unassigned) {
-  const teams = C.poolTeams(doc, p.id), matches = C.poolMatches(doc, p.id), rank = C.rankPool(doc, p.id);
+  const teams = C.poolTeams(cur(), p.id), matches = C.poolMatches(cur(), p.id), rank = C.rankPool(cur(), p.id);
   const L = (id) => C.LETTERS[teams.findIndex((t) => t.id === id)] || "?";
-  const played = matches.filter((m) => C.scoreOf(m.s, m.forfeit, doc.meta.sets)).length;
+  const played = matches.filter((m) => C.scoreOf(m.s, m.forfeit, C.rulesOf(cur(), "pool"))).length;
   const sizeWarn = teams.length && (teams.length < 3 || teams.length > 5);
   return `<section class="card pool">
     <div class="pool-head"><h2>Poule ${esc(p.name)}${p.court ? ` · <span class="muted">Terrain ${esc(p.court)}</span>` : ""}</h2><span class="muted">${played}/${matches.length} matchs</span></div>
@@ -723,7 +914,7 @@ function poolCard(p, unassigned) {
     ${!readOnly && teams.length < 5 && unassigned.length ? `<div class="row">${comboHTML({ dataCh: "pt-add", attrs: `data-id="${p.id}"`, placeholder: "Ajouter une équipe à la poule…", options: unassigned.map((t) => ({ value: t.id, label: t.name, search: t.name })) })}</div>` : ""}
     <h3>Matchs</h3>
     ${matches.map((m, i) => {
-      const sc = C.scoreOf(m.s, m.forfeit, doc.meta.sets);
+      const sc = C.scoreOf(m.s, m.forfeit, C.rulesOf(cur(), "pool"));
       const wa = sc && sc.winner === "A", wb = sc && sc.winner === "B";
       const st = matchState(m);
       return `<div class="pm ${st}">
@@ -733,12 +924,12 @@ function poolCard(p, unassigned) {
           <input class="time" data-ch="pm-time" data-id="${m.id}" value="${esc(m.time || "")}" placeholder="Heure" aria-label="Heure">
           <select class="ff" data-ch="pm-ff" data-id="${m.id}" aria-label="Forfait"><option value="">Pas de forfait</option><option value="A" ${m.forfeit === "A" ? "selected" : ""}>Forfait ${L(m.a)}</option><option value="B" ${m.forfeit === "B" ? "selected" : ""}>Forfait ${L(m.b)}</option></select>
           <button class="icon" data-act="pm-del" data-id="${m.id}" aria-label="Supprimer le match">✕</button>`}</div>
-        <div class="pm-body"><span class="tn ${wa ? "w" : ""}"><b>${L(m.a)}</b> ${esc(C.shortName(doc, m.a))}</span>
-          <span class="sets">${readOnly ? `<b class="score-read">${sc ? (m.forfeit ? "forfait" : esc(C.fmtSets(m.s).replace(/-/g, "–"))) : "–"}</b>` : setInputs("pm", m.id, m.s, doc.meta.sets, !!m.forfeit)}</span>
-          <span class="tn r ${wb ? "w" : ""}">${esc(C.shortName(doc, m.b))} <b>${L(m.b)}</b></span></div>
+        <div class="pm-body"><span class="tn ${wa ? "w" : ""}"><b>${L(m.a)}</b> ${esc(C.shortName(cur(), m.a))}</span>
+          <span class="sets">${readOnly ? `<b class="score-read">${sc ? (m.forfeit ? "forfait" : esc(C.fmtSets(m.s).replace(/-/g, "–"))) : "–"}</b>` : setInputs("pm", m.id, m.s, C.rulesOf(cur(), "pool"), !!m.forfeit)}</span>
+          <span class="tn r ${wb ? "w" : ""}">${esc(C.shortName(cur(), m.b))} <b>${L(m.b)}</b></span></div>
       </div>`;
     }).join("")}
-    ${readOnly ? "" : `<div class="row mt">${comboHTML({ id: "nm-a-" + p.id, value: teams[0] ? teams[0].id : "", placeholder: "Équipe A", options: teams.map((t, i) => ({ value: t.id, label: C.LETTERS[i] + " " + C.shortName(doc, t.id), search: t.name + " " + C.shortName(doc, t.id) })) })}<span>contre</span>${comboHTML({ id: "nm-b-" + p.id, value: teams[1] ? teams[1].id : "", placeholder: "Équipe B", options: teams.map((t, i) => ({ value: t.id, label: C.LETTERS[i] + " " + C.shortName(doc, t.id), search: t.name + " " + C.shortName(doc, t.id) })) })}<button class="b sm sec" data-act="pm-add" data-id="${p.id}">+ Match</button></div>
+    ${readOnly ? "" : `<div class="row mt">${comboHTML({ id: "nm-a-" + p.id, value: teams[0] ? teams[0].id : "", placeholder: "Équipe A", options: teams.map((t, i) => ({ value: t.id, label: C.LETTERS[i] + " " + C.shortName(cur(), t.id), search: t.name + " " + C.shortName(cur(), t.id) })) })}<span>contre</span>${comboHTML({ id: "nm-b-" + p.id, value: teams[1] ? teams[1].id : "", placeholder: "Équipe B", options: teams.map((t, i) => ({ value: t.id, label: C.LETTERS[i] + " " + C.shortName(cur(), t.id), search: t.name + " " + C.shortName(cur(), t.id) })) })}<button class="b sm sec" data-act="pm-add" data-id="${p.id}">+ Match</button></div>
       <div class="row mt">${armBtn("regen:" + p.id, "Recréer tous les matchs", "Effacer les scores et recréer ?", "sec")} ${armBtn("delpool:" + p.id, "Supprimer la poule", "Confirmer la suppression")}</div>`}
     <h3>Classement</h3>${rankTable(rank, { q: 2 })}
   </section>`;
@@ -802,11 +993,11 @@ function layoutFor(spec) {
   return { pos, X, XSF, XF, pageW, pageH, yWlabel: 21, yWcol: 25.4, yLlabel: yL0 - 10, yLcol: yL0 - 5.5, yFlabel: midY - 25, note: [XSF, 8, 90, 36], format: [XSF, pageH - 48, 44, 28], podium: [XF + 2, pageH - 44], podiumLabel: [XF + 1, pageH - 27.5] };
 }
 const boxW = (m, spec) => (spec.demi.includes(m) || m === spec.finale || m === spec.third ? 45 : W);
-function seedOf(tid) { const i = (doc.bracket.seeds || []).indexOf(tid); return i >= 0 ? i + 1 : null; }
-function teamLabel(tid) { const s = seedOf(tid); return `${s ? `<b>TS${s}</b> ` : ""}${esc(C.shortName(doc, tid))}`; }
+function seedOf(tid) { const i = (cur().bracket.seeds || []).indexOf(tid); return i >= 0 ? i + 1 : null; }
+function teamLabel(tid) { const s = seedOf(tid); return `${s ? `<b>TS${s}</b> ` : ""}${esc(C.shortName(cur(), tid))}`; }
 function srcLabel(br, slot) {
   const [k, v] = slot;
-  if (k === "S") { const t = (doc.bracket.seeds || [])[v - 1]; return t && doc.teams[t] ? ["team", teamLabel(t), t] : ["bye", "exempt"]; }
+  if (k === "S") { const t = (cur().bracket.seeds || [])[v - 1]; return t && cur().teams[t] ? ["team", teamLabel(t), t] : ["bye", "exempt"]; }
   const r = br.res[v];
   if (r.winner) { const t = k === "W" ? r.winner : r.loser; if (t === C.BYE) return ["bye", "exempt"]; return ["team", teamLabel(t), t]; }
   if (k === "L" && (r.status === "bye" || r.status === "void")) return ["bye", "exempt"];
@@ -819,7 +1010,7 @@ function dests(m, spec) {
   return `V→M${w} · ${spec.LB.has(m) ? "P éliminé" : "P→M" + l}`;
 }
 function bracketBox(br, m, interactive, spec, lay) {
-  const [x, y] = lay.pos[m], w = boxW(m, spec), r = br.res[m], info = (doc.bracket.info || {})[m] || {};
+  const [x, y] = lay.pos[m], w = boxW(m, spec), r = br.res[m], info = (cur().bracket.info || {})[m] || {};
   const st = `left:calc(${x}*var(--u));top:calc(${y}*var(--u));width:calc(${w}*var(--u));height:calc(${BH}*var(--u))`;
   const isBye = r.status === "bye" || r.status === "void" || r.status === "waiting-bye";
   if (isBye) {
@@ -860,27 +1051,27 @@ function bracketSVG(br, spec, lay) {
   return `<svg class="ln" viewBox="0 0 ${lay.pageW} ${lay.pageH}" preserveAspectRatio="none">${lines.join("")}</svg>`;
 }
 function bracketSheet(interactive) {
-  const spec = C.specOf(doc), lay = layoutFor(spec), br = C.resolveBracket(doc);
+  const spec = C.specOf(cur()), lay = layoutFor(spec), br = C.resolveBracket(cur());
   const { X, XSF, XF, pageW, pageH } = lay;
   const size = spec.size;
-  const seeds = (doc.bracket.seeds || []).map((t, i) => (t && doc.teams[t] ? `TS${i + 1} ${esc(C.shortName(doc, t))}` : null)).filter(Boolean);
+  const seeds = (cur().bracket.seeds || []).map((t, i) => (t && cur().teams[t] ? `TS${i + 1} ${esc(C.shortName(cur(), t))}` : null)).filter(Boolean);
   const n = seeds.length;
   const wr1 = wRoundsOf(spec)[0] || [];
   const byesR1 = wr1.filter((m) => br.res[m].status !== "ready" && br.res[m].status !== "done").length;
   const real = spec.ORDER.filter((m) => ["ready", "done", "pending"].includes(br.res[m].status)).length;
-  const absent = []; for (let s = 1; s <= size; s++) if (!(doc.bracket.seeds || [])[s - 1]) absent.push(s);
-  const nm = (m, k) => { const r = br.res[m]; const t = k === "w" ? r.winner : r.loser; return r.status === "done" && t ? esc(C.shortName(doc, t)) : ""; };
+  const absent = []; for (let s = 1; s <= size; s++) if (!(cur().bracket.seeds || [])[s - 1]) absent.push(s);
+  const nm = (m, k) => { const r = br.res[m]; const t = k === "w" ? r.winner : r.loser; return r.status === "done" && t ? esc(C.shortName(cur(), t)) : ""; };
   const col = (x, y, t) => `<div class="col" style="left:calc(${x}*var(--u));top:calc(${y}*var(--u))">${t}</div>`;
   const sec = (x, y, t) => `<div class="sec" style="left:calc(${x}*var(--u));top:calc(${y}*var(--u))">${t}</div>`;
-  const cat = doc.meta.category, cc = catClass(cat);
+  const cat = C.divLabel(ui.div), cc = ui.div === "M" ? "H" : "F";
   const wLabs = wr1.map((_, i) => null) && wRoundsOf(spec).map((grp, i) => {
-    const st = (C.specOf(doc).STAGE[grp[0]] || "").replace(/^TG · /, "");
+    const st = (C.specOf(cur()).STAGE[grp[0]] || "").replace(/^TG · /, "");
     return st || `${i + 1}e tour`;
   });
   const lLabs = spec.lGroups.map((grp) => (spec.STAGE[grp[0]] || "").replace(/^TP · /, "TP "));
   const [nx, ny, nw, nh] = lay.note, [fx, fy, fw, fh] = lay.format, [px, py] = lay.podium, [lx, ly] = lay.podiumLabel;
   return `<div class="de16 ${cc}" data-keep-scroll="de16" style="--pw:${pageW};--ph:${pageH}">
-    <div class="hdr" style="left:calc(8*var(--u));right:calc(8*var(--u));top:calc(6*var(--u));height:calc(13*var(--u))"><div class="dbadge">LMVB</div><div class="htxt"><div class="h1">Tableau ${size} double élimination — ${esc(doc.meta.name)} (${n} équipes${byesR1 ? `, ${byesR1} exemptée${byesR1 > 1 ? "s" : ""}` : ""})</div>
+    <div class="hdr" style="left:calc(8*var(--u));right:calc(8*var(--u));top:calc(6*var(--u));height:calc(13*var(--u))"><div class="dbadge">LMVB</div><div class="htxt"><div class="h1">Tableau ${size} double élimination — ${esc(doc.meta.name)} · ${esc(C.divLabel(ui.div))} (${n} équipes${byesR1 ? `, ${byesR1} exemptée${byesR1 > 1 ? "s" : ""}` : ""})</div>
       <div class="h2"><b>${esc(fmtDate(doc.meta.date))}</b>${doc.meta.place ? " · " + esc(doc.meta.place) : ""}</div></div>
       <div class="hright"><div class="sexe">Tournoi ${esc(cat.toLowerCase())}</div><div class="phase">${real} matchs</div></div></div>
     ${sec(10, lay.yWlabel, "TABLEAU GAGNANT · 0 défaite")}
@@ -894,21 +1085,21 @@ function bracketSheet(interactive) {
       <b>${n} équipes</b> sur un tableau de ${size}${absent.length ? ` : TS${absent[0]}${absent.length > 1 ? ` à TS${absent[absent.length - 1]}` : ""} absentes, donc <b>${byesR1} exemptée${byesR1 > 1 ? "s" : ""} au 1er tour</b>` : ""}.
       <b>${real} matchs réels</b>. À 4 équipes, <b>demi-finales croisées</b> puis finale et match pour la 3e place.<br>
       <b>Têtes de série :</b> ${seeds.join(" · ") || "à remplir"}.</div>
-    <div class="note" style="left:calc(${fx}*var(--u));top:calc(${fy}*var(--u));width:calc(${fw}*var(--u));height:calc(${fh}*var(--u))"><h4>Format</h4>${doc.meta.sets == 3 ? "2 sets gagnants de 21 pts, 3e set en 15 pts." : "1 set de 21 points."} Arbitrage : l'équipe qui vient de perdre sur le terrain, ou une équipe éliminée.</div>
+    <div class="note" style="left:calc(${fx}*var(--u));top:calc(${fy}*var(--u));width:calc(${fw}*var(--u));height:calc(${fh}*var(--u))"><h4>Format</h4>${esc(formatRules(cur(), "bracket"))} Finales : ${esc(formatRules(cur(), "finals"))}. Arbitrage : l'équipe qui vient de perdre sur le terrain, ou une équipe éliminée.</div>
     <div class="pod" style="left:calc(${px}*var(--u));top:calc(${py}*var(--u))"><div style="height:calc(10*var(--u))">2<span>${nm(spec.finale, "l")}</span></div><div style="height:calc(14*var(--u))">1<span>${nm(spec.finale, "w")}</span></div><div style="height:calc(7*var(--u))">3<span>${nm(spec.third, "w")}</span></div></div>
     <div class="col" style="left:calc(${lx}*var(--u));top:calc(${ly}*var(--u));text-transform:none">Podium</div>
     <div class="foot" style="left:calc(8*var(--u));right:calc(8*var(--u));bottom:calc(4*var(--u))"><span>LMVB · Tableau ${size} double élimination${size === 16 ? " (formule FFvolley)" : ""} · ${esc(cat)}</span><span>${esc(doc.meta.name)}</span></div>
   </div>`;
 }
 function tabBracket() {
-  const teams = C.teamsOf(doc), seeds = doc.bracket.seeds || [];
+  const teams = C.teamsOf(cur()), seeds = cur().bracket.seeds || [];
   const used = new Set(seeds.filter(Boolean));
-  const nAuto = C.pairsOf(doc).length || teams.length;
-  const nTeams = C.nTeamsOf(doc);
-  const size = C.sizeOf(doc);
+  const nAuto = C.pairsOf(cur()).length || teams.length;
+  const nTeams = C.nTeamsOf(cur());
+  const size = C.sizeOf(cur());
   const autoSize = C.autoSizeFor(nTeams || 16);
-  const manualN = doc.bracket.nTeams != null && doc.bracket.nTeams > 0;
-  const manualS = doc.bracket.size === 8 || doc.bracket.size === 16 || doc.bracket.size === 32;
+  const manualN = cur().bracket.nTeams != null && cur().bracket.nTeams > 0;
+  const manualS = cur().bracket.size === 8 || cur().bracket.size === 16 || cur().bracket.size === 32;
   const seedEditor = readOnly ? "" : `<div class="card"><h2>Taille du tableau</h2>
     <p class="muted small">${nAuto ? `${nAuto} paire${nAuto > 1 ? "s" : ""} inscrite${nAuto > 1 ? "s" : ""}` : "Aucune paire inscrite pour l'instant"}. Le nombre d'équipes suit automatiquement les inscriptions, et la taille du tableau s'ajuste (8, 16 ou 32). Tu peux forcer l'un ou l'autre ci-dessous.</p>
     <div class="two"><div><label class="f">Nombre d'équipes</label>
@@ -917,17 +1108,17 @@ function tabBracket() {
     </div><div><label class="f">Taille du tableau</label>
       <select data-ch="bsize">
         <option value="auto" ${manualS ? "" : "selected"}>Automatique (${autoSize})</option>
-        <option value="8" ${doc.bracket.size === 8 ? "selected" : ""}>8 équipes</option>
-        <option value="16" ${doc.bracket.size === 16 ? "selected" : ""}>16 équipes (modèle Louis, M1–M30)</option>
-        <option value="32" ${doc.bracket.size === 32 ? "selected" : ""}>32 équipes</option>
+        <option value="8" ${cur().bracket.size === 8 ? "selected" : ""}>8 équipes</option>
+        <option value="16" ${cur().bracket.size === 16 ? "selected" : ""}>16 équipes (modèle Louis, M1–M30)</option>
+        <option value="32" ${cur().bracket.size === 32 ? "selected" : ""}>32 équipes</option>
       </select>
     </div></div>
     ${manualN || manualS ? `<div class="row mt"><button class="b sm sec" data-act="bracket-auto">Revenir à l'automatique</button></div>` : ""}
     <details ${seeds.filter(Boolean).length ? "" : "open"} class="mt"><summary>Têtes de série (TS1 à TS${size})</summary>
     <p class="muted small">Remplis depuis les poules (tous les 1ers, puis tous les 2es…), depuis l'ordre des inscriptions, ou à la main. Les places vides deviennent des exempts.</p>
-    <div class="row">${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedpools", "Remplir depuis les poules", "Les résultats du tableau seront à ressaisir. Confirmer ?")}
-      ${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedorder", "Remplir depuis l'ordre des équipes", "Confirmer ?")}
-      ${armBtnIf(seeds.some(Boolean) && Object.keys(doc.bracket.results || {}).length, "seedinsc", "Remplir depuis les inscriptions", "Confirmer ?")}</div>
+    <div class="row">${armBtnIf(seeds.some(Boolean) && Object.keys(cur().bracket.results || {}).length, "seedpools", "Remplir depuis les poules", "Les résultats du tableau seront à ressaisir. Confirmer ?")}
+      ${armBtnIf(seeds.some(Boolean) && Object.keys(cur().bracket.results || {}).length, "seedorder", "Remplir depuis l'ordre des équipes", "Confirmer ?")}
+      ${armBtnIf(seeds.some(Boolean) && Object.keys(cur().bracket.results || {}).length, "seedinsc", "Remplir depuis les inscriptions", "Confirmer ?")}</div>
     ${teams.length > size ? `<p class="warn">${teams.length} équipes : le tableau a ${size} places, seules les ${size} premières têtes de série y entrent.</p>` : ""}
     <div class="seedgrid">${Array.from({ length: size }, (_, i) => `<label><b>TS${i + 1}</b></label>${comboHTML({ dataCh: "seed", attrs: `data-i="${i}"`, value: seeds[i] || "", blank: "— exempt —", placeholder: "Rechercher une équipe…", options: teams.map((t) => ({ value: t.id, label: t.name, search: t.name, disabled: used.has(t.id) && seeds[i] !== t.id })) })}`).join("")}</div>
   </details></div>`;
@@ -942,25 +1133,26 @@ function armBtnIf(cond, key, label, armedLabel) {
   return cond ? armBtn(key, label, armedLabel, "sec") : `<button class="b sm sec" data-act="${key}">${label}</button>`;
 }
 function openMatchSheet(m) {
-  const br = C.resolveBracket(doc), r = br.res[m], spec = br.spec;
+  const br = C.resolveBracket(cur()), r = br.res[m], spec = br.spec;
   if (!(r.status === "ready" || r.status === "done")) return;
-  const res = (doc.bracket.results || {})[m];
+  const res = (cur().bracket.results || {})[m];
   const sets = res && res.a === r.a && res.b === r.b ? res.s : null;
   const ff = res && res.a === r.a && res.b === r.b ? res.forfeit : "";
-  const info = (doc.bracket.info || {})[m] || {};
+  const info = (cur().bracket.info || {})[m] || {};
   const [w, l] = C.dest(m, spec.G);
-  const rows = doc.meta.sets == 3 ? 3 : 1;
+  const brRules = C.rulesOf(cur(), (function(){ const spec = C.specOf(cur()); return (spec.demi.includes(m) || m === spec.finale || m === spec.third) ? "finals" : "bracket"; })());
+  const rows = C.setSlots(brRules);
   let setRows = "";
   for (let i = 0; i < rows; i++) {
     const s = (sets && sets[i]) || ["", ""];
-    setRows += `<div class="setrow"><span class="l">Set ${i + 1}${i === 2 ? " (15 pts)" : ""}</span><input class="num" type="number" inputmode="numeric" id="bs-${i}-0" value="${esc(s[0])}" aria-label="Set ${i + 1} ${esc(C.shortName(doc, r.a))}"><span>-</span><input class="num" type="number" inputmode="numeric" id="bs-${i}-1" value="${esc(s[1])}" aria-label="Set ${i + 1} ${esc(C.shortName(doc, r.b))}"></div>`;
+    setRows += `<div class="setrow"><span class="l">Set ${i + 1} (${C.setTarget(brRules, i)} pts)</span><input class="num" type="number" inputmode="numeric" id="bs-${i}-0" value="${esc(s[0])}" aria-label="Set ${i + 1} ${esc(C.shortName(cur(), r.a))}"><span>-</span><input class="num" type="number" inputmode="numeric" id="bs-${i}-1" value="${esc(s[1])}" aria-label="Set ${i + 1} ${esc(C.shortName(cur(), r.b))}"></div>`;
   }
   $sheet.innerHTML = `<div class="sheet-in"><div class="row"><h2 class="grow">M${m} · ${esc(spec.STAGE[m])}</h2><button class="icon" data-act="sheet-close" aria-label="Fermer">✕</button></div>
     <p class="muted small">Vainqueur → ${w ? "M" + w : m === spec.finale ? "1re place" : "3e place"} · Perdant → ${m === spec.finale ? "2e place" : m === spec.third ? "4e place" : spec.LB.has(m) ? "éliminé" : "M" + l}</p>
-    <div class="vs"><b>A</b> ${esc(C.teamName(doc, r.a))}<br><b>B</b> ${esc(C.teamName(doc, r.b))}</div>
+    <div class="vs"><b>A</b> ${esc(C.teamName(cur(), r.a))}<br><b>B</b> ${esc(C.teamName(cur(), r.b))}</div>
     <div class="setrow head"><span class="l"></span><span class="hh">A</span><span></span><span class="hh">B</span></div>
     ${setRows}
-    <label class="f">Forfait</label><select id="bs-ff"><option value="">Pas de forfait</option><option value="A" ${ff === "A" ? "selected" : ""}>Forfait de A (${esc(C.shortName(doc, r.a))})</option><option value="B" ${ff === "B" ? "selected" : ""}>Forfait de B (${esc(C.shortName(doc, r.b))})</option></select>
+    <label class="f">Forfait</label><select id="bs-ff"><option value="">Pas de forfait</option><option value="A" ${ff === "A" ? "selected" : ""}>Forfait de A (${esc(C.shortName(cur(), r.a))})</option><option value="B" ${ff === "B" ? "selected" : ""}>Forfait de B (${esc(C.shortName(cur(), r.b))})</option></select>
     <div class="two"><div><label class="f">Heure</label><input id="bs-time" value="${esc(info.time || "")}" placeholder="Heure"></div><div><label class="f">Terrain</label><input id="bs-court" value="${esc(info.court || "")}" placeholder="Terrain"></div></div>
     <p class="err" id="bs-err"></p>
     ${r.status !== "done" ? `<div class="row mt"><button class="b sm ${info.live ? "armed" : "sec"}" data-act="bm-live" data-v="${m}">${info.live ? "Retirer « en cours »" : "Marquer en cours"}</button></div>` : ""}
@@ -972,7 +1164,7 @@ function closeSheet() { $sheet.classList.add("hidden"); $sheet.setAttribute("ari
 
 // ---------- Onglet Classement ----------
 function pathText(br, tid) {
-  return C.bracketPath(doc, br, tid).map((p) => p.bye ? `M${p.m} exempt` : p.next ? `M${p.m} à jouer c. ${esc(C.shortName(doc, p.vs))}` : `M${p.m} ${p.won ? "gagné" : "perdu"} c. ${esc(C.shortName(doc, p.vs))}${p.forfeit ? " (forfait)" : p.s ? " " + esc(C.fmtSets(p.me === "A" ? p.s : p.s.map((s) => [s[1], s[0]]))) : ""}`).join(" → ");
+  return C.bracketPath(cur(), br, tid).map((p) => p.bye ? `M${p.m} exempt` : p.next ? `M${p.m} à jouer c. ${esc(C.shortName(cur(), p.vs))}` : `M${p.m} ${p.won ? "gagné" : "perdu"} c. ${esc(C.shortName(cur(), p.vs))}${p.forfeit ? " (forfait)" : p.s ? " " + esc(C.fmtSets(p.me === "A" ? p.s : p.s.map((s) => [s[1], s[0]]))) : ""}`).join(" → ");
 }
 function finalTable(fr, opts = {}) {
   return `<div class="tscroll"><table class="rank big"><thead><tr><th>Place</th><th>Équipe</th><th class="n">J</th><th class="n" title="Matchs gagnés">V</th><th class="n" title="Matchs perdus">D</th><th class="n" title="Points marqués">PM</th><th class="n" title="Points encaissés">PE</th><th class="n">Diff</th><th class="n">Ratio</th><th class="n" title="Sets gagnés-perdus">Sets</th><th class="n" title="Points marqués par match">Moy.</th></tr></thead><tbody>
@@ -995,16 +1187,321 @@ function statsBlock(fr) {
   </ul>`;
 }
 function tabRanking() {
-  const fr = C.finalRanking(doc), pools = C.poolsOf(doc);
-  const inBracket = fr.rows.filter((r) => (doc.bracket.seeds || []).includes(r.id));
+  const fr = C.finalRanking(cur()), pools = C.poolsOf(cur());
+  const inBracket = fr.rows.filter((r) => (cur().bracket.seeds || []).includes(r.id));
   return `<div class="cols2">
   <div class="card wide"><h2>${fr.complete ? "Classement final" : "Classement provisoire"}</h2>
     <p class="muted small">${fr.complete ? "Places 1 à 4 d'après les finales, puis selon le tour d'élimination du tableau perdant. " : "Le classement devient définitif quand la finale est jouée. "}Toutes les rencontres comptent (poules et tableau). Ratio = points marqués ÷ points encaissés (∞ si aucun point encaissé).</p>
     ${finalTable(fr)}</div>
   <div class="card"><h2>Statistiques</h2>${statsBlock(fr)}</div>
   ${inBracket.length ? `<div class="card"><h2>Parcours dans le tableau</h2><ul class="list paths">${inBracket.map((r) => `<li><div><b>${esc(r.name)}</b><br><span class="muted small">${pathText(fr.br, r.id) || "pas encore joué"}</span></div></li>`).join("")}</ul></div>` : ""}
-  ${pools.length ? `<div class="card wide"><h2>Classements des poules</h2><div class="pools-grid">${pools.map((p) => `<div><h3>Poule ${esc(p.name)}</h3>${rankTable(C.rankPool(doc, p.id), { q: 2 })}</div>`).join("")}</div></div>` : ""}
+  ${pools.length ? `<div class="card wide"><h2>Classements des poules</h2><div class="pools-grid">${pools.map((p) => `<div><h3>Poule ${esc(p.name)}</h3>${rankTable(C.rankPool(cur(), p.id), { q: Number(C.effectiveRules(cur()).qualifiers) || 0 })}</div>`).join("")}</div></div>` : ""}
   </div>`;
+}
+
+
+function pointsField(name, val) {
+  const n = Number(val) || 21;
+  const custom = n !== 15 && n !== 21;
+  return `<div class="pts-field"><select name="${name}" data-points>
+    <option value="15" ${n === 15 ? "selected" : ""}>15 points</option>
+    <option value="21" ${n === 21 ? "selected" : ""}>21 points</option>
+    <option value="custom" ${custom ? "selected" : ""}>Autre…</option>
+  </select><input class="num" name="${name}Custom" type="number" min="1" max="99" value="${n}" ${custom ? "" : "hidden"} aria-label="Points personnalisés"></div>`;
+}
+function winSetsField(name, val) {
+  return `<select name="${name}"><option value="1" ${Number(val) !== 2 ? "selected" : ""}>1 set gagnant</option><option value="2" ${Number(val) === 2 ? "selected" : ""}>2 sets gagnants</option></select>`;
+}
+function ptsVal(data, name) {
+  if (data[name] === "custom") return Math.max(1, Math.min(99, +data[name + "Custom"] || 21));
+  return Math.max(1, +data[name] || 21);
+}
+function rulesFromForm(data, prefix) {
+  const p = prefix ? prefix + "_" : "";
+  return {
+    pointsPool: ptsVal(data, p + "pointsPool"),
+    pointsBracket: ptsVal(data, p + "pointsBracket"),
+    pointsFinals: ptsVal(data, p + "pointsFinals"),
+    winSetsPool: +data[p + "winSetsPool"] === 2 ? 2 : 1,
+    winSetsBracket: +data[p + "winSetsBracket"] === 2 ? 2 : 1,
+    winSetsFinals: +data[p + "winSetsFinals"] === 2 ? 2 : 1,
+    tieBreak: Math.max(1, +data[p + "tieBreak"] || 15),
+    nPools: data[p + "nPools"] ? Math.max(1, Math.min(12, +data[p + "nPools"])) : null,
+    poolTarget: Math.max(3, Math.min(5, +data[p + "poolTarget"] || 4)),
+    qualifiers: Math.max(0, Math.min(5, +data[p + "qualifiers"] || 0)),
+    tiebreak: String(data[p + "tiebreak"] || "wins,ratio,h2h,pf").split(",").map((s) => s.trim()).filter((k) => C.TIEBREAK_OPTS.some((o) => o.id === k)),
+  };
+}
+
+function tabReglement() {
+  const fivb = "2 sets gagnants de 21 points (écart de 2 ; en cas d'égalité 20-20, le set continue : 22-20, 23-21, etc.). Set décisif à 15 points, écart de 2.";
+  const nowPool = formatRules(cur(), "pool");
+  const nowBr = formatRules(cur(), "bracket");
+  const nowFi = formatRules(cur(), "finals");
+  const offOfficial = (txt, official) => txt === official ? "" : `<p><span class="local-rule">Règle locale LMBV</span> Le format de cette étape, réglé dans les Modalités, diffère du format officiel FIVB indiqué ci-dessus.</p>`;
+  return `<article class="reglement">
+    <div class="card lede">
+      <h2>Règlement &amp; charte</h2>
+      <p>Cette page reprend les documents de la Ligue Martiniquaise de Volleyball (LMVB) pour le championnat de beach-volley, saison 2026–2027. Ce sont les règles qui s'appliquent ici en premier.</p>
+      <p>Les points d'arbitrage et de jeu non détaillés dans ces documents sont complétés par les <b>Règles officielles de Beach Volleyball de la FIVB, édition 2025–2028</b> (approuvées par le 39<sup>e</sup> Congrès mondial FIVB de 2024, applicables depuis le 1<sup>er</sup> janvier 2025), auxquelles se réfère aussi la FFVolley. Rien n'a été inventé : quand une règle locale s'écarte du texte officiel, elle est signalée par <span class="local-rule">Règle locale LMBV</span>.</p>
+      <nav class="reg-nav" aria-label="Dans cette page">
+        <a href="#reg-interieur">Règlement intérieur</a>
+        <a href="#reg-arbitrage">Arbitrage</a>
+        <a href="#reg-format">Système de jeu</a>
+        <a href="#reg-charte">Charte &amp; bonnes pratiques</a>
+      </nav>
+    </div>
+
+    <div class="card reg-now" id="reg-format-actuel">
+      <h2>Format de cette étape</h2>
+      <p class="muted small">Valeurs actuellement enregistrées dans les modalités du tournoi, pour le tableau ${esc(C.divLabel(ui.div))}. Elles s'appliquent aux scores, aux poules, au tableau et au direct.</p>
+      <dl>
+        <dt>Poules</dt><dd>${esc(nowPool)}</dd>
+        <dt>Tableau</dt><dd>${esc(nowBr)}</dd>
+        <dt>Finales</dt><dd>${esc(nowFi)}</dd>
+      </dl>
+      ${offOfficial(nowPool + nowBr + nowFi, fivb + fivb + fivb) || (nowPool.includes("2 sets gagnants de 21") && nowBr.includes("2 sets gagnants de 21") && nowFi.includes("2 sets gagnants de 21") ? `<p class="muted small">Ce format correspond au format officiel FIVB (deux sets gagnants de 21, set décisif à 15, écart de 2 points).</p>` : `<p><span class="local-rule">Règle locale LMBV</span> Le format officiel FIVB est : ${esc(fivb)} Si les valeurs ci-dessus sont différentes, c'est le format de cette étape qui prime, tel que réglé par l'organisation.</p>`)}
+    </div>
+
+    <div class="card reg-card" id="reg-interieur">
+      <h2>Règlement intérieur</h2>
+      <p class="muted small">Source : Règlement général du championnat de beach-volley de la LMVB, et Règlement annuel des épreuves, saison 2026/2027.</p>
+
+      <h3>Généralités et catégories</h3>
+      <p>Il est institué un Championnat Régional de Beach Volley-ball masculin et féminin, organisé par la Ligue Martiniquaise de Volleyball (LMVB) de septembre à juin. Il permet de décerner les titres de Champion Régional de Beach Volley masculin et féminin. La LMVB définit chaque année les catégories en compétition pour lesquelles un titre est décerné.</p>
+      <p>La compétition est ouverte à tous les licenciés de beach-volley réglementairement inscrits à la Fédération Française de Volley-ball, et aux jeunes réglementairement surclassés si besoin (surclassement identique à celui du volley-ball). Les championnats sont destinés aux catégories M15, M18, M21 et Senior. La licence « Compétition Beach Volley » est obligatoire.</p>
+
+      <h3>Composition des équipes</h3>
+      <p>Les équipes de 2 joueurs évoluant ensemble sur le terrain sont formées librement, en respectant les genres masculin / féminin. Les deux joueurs n'ont pas l'obligation d'être licenciés dans un même club. S'ils souhaitent participer à un tournoi organisé par la FFVB en France, il est conseillé qu'ils soient inscrits dans le même club.</p>
+      <p>Une équipe qui se présente à l'appel de l'arbitre avec moins de deux joueurs est considérée comme incomplète et est déclarée forfait.</p>
+
+      <h3>Inscriptions, retraits et modifications</h3>
+      <p>Les inscriptions des paires se font pour chaque journée dans le délai défini au préalable par la commission beach-volley, communiqué par voie de presse ou par tout autre moyen (réseaux sociaux) à disposition de la LMVB.</p>
+      <p>Droits d'inscription : <b>10&nbsp;€ par joueur</b>, soit <b>20&nbsp;€ par équipe</b>. La charte 2026–2027 ajoute une garantie récupérable (voir plus bas) : le total demandé à l'inscription en ligne est alors de 25&nbsp;€ par équipe.</p>
+      <ul>
+        <li>Les désinscriptions sont possibles sans justification avant la date limite d'inscription.</li>
+        <li>Toute désinscription après la clôture ne peut se faire sans autorisation préalable de l'instance fédérale administrant le tournoi, et sans le règlement des frais de pénalités prévus au chapitre « sanctions et amendes ».</li>
+        <li>Les modifications d'équipe sont possibles sans pénalités jusqu'à la date de clôture des inscriptions. Si un joueur apparaît dans plusieurs équipes inscrites au même tournoi, c'est la dernière équipe inscrite qui est retenue.</li>
+        <li>Après le délai prévu, pour une étape du championnat (hors play-off), une modification d'équipe doit être proposée et validée par la commission beach-volley.</li>
+        <li>Une modification après la date limite d'inscription, sans raison médicale, doit être justifiée au mieux et validée par la commission. Elle entraîne des frais de pénalités. En cas d'acceptation et de règlement des droits, l'équipe est replacée dans le tableau selon le nombre de points de la paire reconstituée, sans pouvoir être mieux classée que l'équipe constituée à l'origine.</li>
+        <li>Une équipe inscrite qui ne se présente pas à un tournoi, ou se désistant du Championnat de France Beach Volley Séries en cours de compétition, peut être soumise aux sanctions du chapitre « sanctions et amendes ».</li>
+        <li>Tout joueur qui se désiste sans justificatif valable après la date de clôture des inscriptions n'est pas remboursé de ses frais de participation.</li>
+      </ul>
+
+      <h3>Forfaits</h3>
+      <p>Une équipe perd la rencontre par forfait quand :</p>
+      <ol>
+        <li>elle a fait participer à la rencontre un licencié suspendu ;</li>
+        <li>un des membres est disqualifié, expulsé du tournoi… ;</li>
+        <li>un des membres est médicalement inapte à jouer avant le début de la rencontre ;</li>
+        <li>elle refuse de jouer à l'appel de l'arbitre.</li>
+      </ol>
+      <p>Selon le règlement général LMVB, la perte d'un match par forfait correspond à un forfait général de tournoi : est considérée forfait général l'équipe qui perd une rencontre dans le même tournoi dans les conditions prévues ci-dessus.</p>
+
+      <h3>Sanctions</h3>
+      <ul>
+        <li>Toute contestation doit être signifiée aux membres de la commission beach, sous peine de perte de match.</li>
+        <li>Tout comportement agressif ou injurieux est sanctionné par l'interdiction de participer aux tournois de beach.</li>
+        <li>Le règlement renvoie aussi au « droit et amendes RGF » pour les montants, qui ne sont pas détaillés dans ce document.</li>
+      </ul>
+
+      <h3>Récompenses</h3>
+      <p>La LMVB attribue des récompenses aux trois premières équipes de chaque tournoi, masculin et féminin. Le règlement annuel précise que, pour chaque étape, on avisera comment répartir une dotation financière s'il peut y en avoir une, et que les gains des lauréats leur sont reversés par la LMVB à l'issue de chaque étape. Le principe du prize money pour 2026–2027 est décrit dans la charte ci-dessous.</p>
+
+      <h3>Calendrier 2026/2027</h3>
+      <p>La compétition est organisée sous forme de tournois. Conformément au RPE_BVS, le championnat de Martinique peut varier en fonction des journées, « de la Série 3 à la Série 2 250 ? » (formulation du document annuel, non précisée davantage). Les dates retenues sont données sous réserve de modification, telles qu'écrites dans le règlement annuel :</p>
+      <ul>
+        <li>Journée 1 : 26 septembre</li>
+        <li>Journée 2 : 10/18/26</li>
+        <li>Journée 3 : 11/21/26</li>
+        <li>Journée 4 : 12 décembre</li>
+        <li>Journée 5 : 01/09/27</li>
+        <li>Journée 6 : 02/27/27</li>
+        <li>Journée 7 : 03/21/27</li>
+        <li>Journée 8 : 18 avril 2027</li>
+        <li>Journée 9 : 08 mai 2027</li>
+        <li>Play-off du championnat de beach-volley Martinique : 06/05/27</li>
+      </ul>
+
+      <h3>Points au classement par paire</h3>
+      <div class="tscroll"><table class="rank"><thead><tr><th>Rang</th><th class="n">Points</th></tr></thead><tbody>
+        <tr><td>1</td><td class="n">150</td></tr><tr><td>2</td><td class="n">135</td></tr><tr><td>3</td><td class="n">120</td></tr>
+        <tr><td>4</td><td class="n">105</td></tr><tr><td>5 et 6</td><td class="n">90</td></tr><tr><td>7 et 8</td><td class="n">75</td></tr>
+        <tr><td>9 à 12</td><td class="n">60</td></tr><tr><td>13 et 14</td><td class="n">45</td></tr>
+        <tr><td>15 et 16</td><td class="n">30</td></tr><tr><td>17 à 20</td><td class="n">15</td></tr>
+        <tr><td>21 et +</td><td class="n">0</td></tr>
+      </tbody></table></div>
+
+      <h3>Play-offs</h3>
+      <p>Pour être éligible à la qualification aux play-offs du Championnat de Martinique de Beach Volley, chaque joueur doit être titulaire d'une licence Outdoor souscrite auprès d'un club affilié à la LMVB. À la fin de la saison, la LMVB sélectionne pour les play-offs les équipes composées de joueurs licenciés beach-volley. Ces équipes doivent avoir participé ensemble à au moins deux étapes du championnat et avoir accumulé le plus de points au classement.</p>
+      <p>En cas de blessure d'un des joueurs, l'autre peut faire appel à un joueur avec lequel il a joué au moins deux fois et ayant cumulé assez de points durant la saison.</p>
+      <p>Le nombre d'équipes aux play-offs est déterminé selon le nombre d'équipes régulières participant aux étapes : les 8 premières paires sont qualifiées pour les play-offs de la saison 2026/2027. La commission communiquera sa décision quant au nombre d'équipes sélectionnées lors de la 7<sup>e</sup> journée du championnat.</p>
+    </div>
+
+    <div class="card reg-card" id="reg-arbitrage">
+      <h2>Arbitrage</h2>
+      <h3>Organisation sur les étapes LMVB</h3>
+      <p>Le principe est l'auto-arbitrage ou l'arbitrage par une tierce équipe. Seule la finale est dirigée par un arbitre. La compétition peut être placée sous la responsabilité d'un juge-arbitre désigné par la LMVB. Seul l'arbitre est décisionnaire sur le terrain.</p>
+      <p><span class="local-rule">Règle locale LMBV</span> Les règles du jeu appliquées sont celles de la FIVB, <b>sauf pour le coaching</b> : le coaching est autorisé lors des temps morts. (En compétitions mondiales et officielles FIVB, les joueurs n'ont pas le droit de recevoir une aide extérieure ou du coaching pendant un match, hors exceptions prévues par la FIVB pour certaines compétitions d'âge ou phases de coupe continentale.)</p>
+      <p><span class="local-rule">Règle locale LMBV</span> Toute contestation doit aussi être signifiée aux membres de la commission beach, sous peine de perte de match.</p>
+
+      <h3>Tenues</h3>
+      <p>Les équipes doivent se présenter en tenues réglementaires uniformes (au plus tard à la dernière étape). Rappel du règlement LMVB : l'équipement d'un joueur se compose d'un short ou d'un maillot de bain et d'un tee-shirt ou d'une brassière de même type et couleur. Les maillots doivent être numérotés 1 et 2. Le numéro doit être placé sur la poitrine (8&nbsp;cm × 6&nbsp;cm), de couleur contrastée avec celle des maillots. Brassières comme débardeurs peuvent être remplacés par de simples T-shirts.</p>
+      <p class="muted small">Les règles FIVB 2025–2028 précisent en outre que les joueurs jouent pieds nus, sauf autorisation des arbitres, et qu'un maillot de corps ou une brassière est facultatif sauf si le règlement du tournoi l'exige — ce que fait ici le règlement LMVB.</p>
+
+      <h3>Compléments officiels (FIVB 2025–2028 / FFVolley)</h3>
+      <p>Ces points ne sont pas détaillés dans les documents LMVB ; ils viennent des règles officielles FIVB, auxquelles le règlement local se réfère.</p>
+      <h4>Capitaine et contestations pendant le match</h4>
+      <p>Un des deux joueurs est capitaine. Pendant le match, seul le capitaine peut parler aux arbitres, lorsque le ballon est hors jeu : pour demander une explication sur l'application des règles (s'il n'est pas satisfait, il informe immédiatement le 1<sup>er</sup> arbitre de son intention de porter réclamation) ; pour demander l'autorisation de changer de tenue, de vérifier le numéro du serveur, le filet, le ballon, la surface, ou de réaligner une ligne ; pour demander des temps morts. En fin de match, le capitaine signe la feuille de match. S'il a demandé un protocole de réclamation non résolu sur le moment, il peut le confirmer par une réclamation écrite sur la feuille de match.</p>
+      <p>Les participants doivent accepter avec esprit sportif les décisions des arbitres, sans les discuter. En cas de doute, des éclaircissements ne peuvent être demandés que via le capitaine.</p>
+
+      <h4>Temps morts</h4>
+      <p>Chaque équipe a droit à un temps mort de 30 secondes par set, demandé par le capitaine, ballon hors jeu, avant le coup de sifflet de service. Dans les compétitions FIVB mondiales et officielles, un temps mort technique de 30 secondes est aussi appliqué automatiquement dans les sets 1 et 2 lorsque la somme des points des deux équipes atteint 21 ; il n'y a pas de temps mort technique dans le set décisif. Sur une étape LMVB en auto-arbitrage, l'organisation peut préciser si ce temps mort technique est retenu.</p>
+
+      <h4>Temps mort médical</h4>
+      <p>Selon le règlement annuel LMVB : un temps mort médical de 5 minutes est autorisé, à raison de <b>1 par joueur et par tournoi</b>. À l'issue des 5 minutes, la paire doit être en capacité de reprendre le match, sinon l'équipe est déclarée forfait. <span class="local-rule">Règle locale LMBV</span> La limitation à un temps médical par joueur et par tournoi, et le forfait de l'équipe si la paire ne peut reprendre, sont précisées par le règlement annuel LMVB.</p>
+      <p>Les règles FIVB 2025–2028 prévoient un temps de récupération de cinq minutes maximum en cas de blessure ou de maladie. Si le joueur n'a pas récupéré à l'expiration de ce délai, son équipe est déclarée incomplète. En cas d'accident grave pendant un échange, l'arbitre interrompt le jeu, le personnel médical peut entrer, et l'échange est ensuite rejoué.</p>
+
+      <h4>Changements de côté</h4>
+      <p>Les équipes changent de camp tous les 7 points dans les sets 1 et 2, et tous les 5 points dans le set décisif (set 3). Le changement est immédiat, sans retard. S'il n'est pas fait à temps, il est effectué dès que l'oubli est remarqué ; le score reste le même. L'intervalle entre les sets dure une minute.</p>
+
+      <h4>Service</h4>
+      <p>L'ordre au service, fixé après le tirage au sort, est maintenu pendant tout le set. Quand l'équipe en réception gagne le droit de servir, ses joueurs « tournent ». Un service dans le mauvais ordre donne un point et le service à l'adversaire. Le serveur doit frapper le ballon dans les 5 secondes après le coup de sifflet d'engagement. Un service avant le sifflet est annulé et recommencé. Si le ballon, après avoir été lancé ou lâché, retombe sans avoir été touché ou attrapé, cela compte comme un service ; aucune autre tentative n'est accordée. Il est interdit de faire écran : un partenaire ne doit pas empêcher les adversaires de voir à la fois la frappe de service et la trajectoire du ballon. Il est interdit de lever les mains au-dessus de la tête pendant le service, jusqu'à ce que la balle ait franchi le filet.</p>
+
+      <h4>Fautes de jeu (rappel)</h4>
+      <ul>
+        <li>Chaque équipe a droit à trois touches maximum pour renvoyer le ballon ; une quatrième touche est une faute. Le contre compte comme une touche d'équipe (il reste alors deux touches). Contrer le service adverse est interdit.</li>
+        <li>Un joueur ne peut pas toucher le ballon deux fois de suite, sauf exceptions (notamment au contre, ou lors de la première touche d'équipe si ce n'est pas une touche haute aux doigts, contacts dans une même action).</li>
+        <li>Le ballon ne doit pas être tenu ni lancé. Toute balle envoyée chez l'adversaire doit être frappée.</li>
+        <li>Il n'y a pas de positions imposées sur le terrain, seul l'ordre au service doit être respecté. Les deux membres de l'équipe doivent toujours être en jeu.</li>
+        <li>Le terrain mesure 8 × 16 m. Hauteur du filet : 2,43 m (hommes) et 2,24 m (femmes), avec des hauteurs adaptées selon les catégories d'âge prévues par la FIVB.</li>
+      </ul>
+      <p>Les comportements incorrects peuvent donner lieu, selon l'échelle FIVB, à un avertissement (verbal puis carton jaune), une pénalisation (carton rouge), une expulsion ou une disqualification.</p>
+    </div>
+
+    <div class="card reg-card" id="reg-format">
+      <h2>Système de jeu / format</h2>
+      <p>Les règles du jeu appliquées sont celles définies par le règlement de beach-volley de la FIVB, sous réserve des précisions locales (coaching, format d'étape, arbitrage).</p>
+      <p>La compétition se déroule sous forme de journées, principalement le week-end. Le schéma peut être différent pour le tournoi masculin et le tournoi féminin, selon le nombre de participants. Les tournois se déroulent généralement avec une phase de poule, puis soit une élimination directe, soit une double élimination. Toute formule sportive doit être validée au préalable par le Directeur de compétition.</p>
+      <p>Phases de poule : la formule est définie selon le nombre d'inscriptions et les possibilités du site d'accueil. Phases finales : la formule complète est définie la veille de l'étape, transmise aux joueurs le matin du débriefing, et validée par la commission. La marque est en continu (RPS). Le comité d'organisation se réserve le droit de modifier la formule initialement établie en cas de fortes pluies ou de manque de temps.</p>
+      <h3>Format officiel FIVB (référence)</h3>
+      <p>${esc(fivb)} Marque continue : si l'équipe au service gagne l'échange, elle marque un point et continue de servir ; si l'équipe en réception gagne l'échange, elle marque un point et obtient le service.</p>
+      <p>Voir plus haut le format retenu pour <b>cette étape</b>.</p>
+      <h3>Déroulement type d'une journée</h3>
+      <ul>
+        <li>Arrivée 8 h.</li>
+        <li>Briefing : annonce de la formule et de la constitution des poules.</li>
+        <li>Montage des terrains et matchs de poule : il n'y a pas de terrain attribué à chaque poule pour le montage, tout le monde participe partout. Un membre de l'organisation supervise le montage pour assurer le respect des normes de la discipline.</li>
+        <li>Remontée des résultats de poule à 13 h au plus tard.</li>
+        <li>Début des finalités à 13 h 30.</li>
+      </ul>
+    </div>
+
+    <div class="card reg-card" id="reg-charte">
+      <h2>Charte et bonnes pratiques</h2>
+      <p class="muted small">Source : Charte du beach-volley en Martinique — Évolution du fonctionnement des étapes, saison 2026–2027.</p>
+      <p>Afin de poursuivre le développement du beach-volley en Martinique et de proposer un circuit plus attractif, compétitif et structuré, plusieurs évolutions sont mises en place cette saison.</p>
+
+      <h3>Montant de l'inscription et prize money</h3>
+      <p>Le montant de la participation aux étapes passe de 5&nbsp;€ à <b>10&nbsp;€ par joueur</b>. Cette augmentation a pour objectif de permettre un prize money directement lié au nombre de participants dans chaque genre. Pour chaque étape, une partie des recettes d'inscription y est consacrée. Le montant est calculé selon le nombre de participants dans chaque genre, afin que la récompense soit proportionnée à la participation réelle.</p>
+      <p>Cela permet de récompenser les bonnes performances tout au long de l'année, et non uniquement au cours d'une seule étape. Un plafond de prize money est fixé pour les étapes classiques. Lorsque les recettes dépassent le montant nécessaire pour atteindre ce plafond, les sommes restantes sont conservées afin d'augmenter le prize money des play-offs de fin de saison, qui bénéficient ainsi d'une enveloppe supérieure à celle des étapes classiques.</p>
+
+      <h3>Inscriptions exclusivement en ligne</h3>
+      <p><span class="local-rule">Règle locale LMBV</span> Lors de cette saison, aucune inscription ne pourra être effectuée directement sur place le jour du tournoi. Toutes les inscriptions devront obligatoirement être réalisées via HelloAsso. Les inscriptions sont clôturées <b>le mercredi précédant le tournoi</b>.</p>
+      <p>Cette organisation permet à un collectif organisationnel réduit d'anticiper le nombre d'équipes, de préparer les poules et les tableaux à l'avance, et d'améliorer l'organisation générale de la journée.</p>
+
+      <h3>Garantie de 5&nbsp;€ par équipe</h3>
+      <p>Afin d'améliorer l'organisation et d'encourager la participation de tous à la mise en place et au rangement des terrains, une garantie de 5&nbsp;€ par équipe est ajoutée lors de l'inscription sur HelloAsso.</p>
+      <div class="tscroll"><table class="rank"><thead><tr><th>Participation</th><th>Garantie</th><th>Total / équipe</th></tr></thead>
+      <tbody><tr><td>20&nbsp;€ (10&nbsp;€ par joueur)</td><td>5&nbsp;€, récupérables</td><td><b>25&nbsp;€</b></td></tr></tbody></table></div>
+      <p>Les 5&nbsp;€ de garantie sont intégralement rendus en espèces à la fin de la journée, sous réserve que l'équipe ait respecté l'ensemble des engagements suivants :</p>
+      <ol>
+        <li><b>Arrivée et émargement.</b> Les deux joueurs de l'équipe doivent être présents à l'heure communiquée par l'organisation et avoir émargé avant l'heure limite indiquée.</li>
+        <li><b>Participation à la mise en place.</b> Les deux joueurs doivent avoir correctement participé à la mise en place des terrains qui leur auront été attribués par l'organisation.</li>
+        <li><b>Participation au démontage.</b> Les joueurs doivent également avoir correctement démonté le ou les terrains qui leur auront été attribués à la fin de leur utilisation.</li>
+      </ol>
+      <p><b>Retard :</b> si l'un des deux joueurs n'a pas émargé avant l'heure limite, la garantie de 5&nbsp;€ de l'équipe ne sera pas restituée. La garantie est collective et indivisible.</p>
+      <p>Le démontage des terrains est organisé en fonction des besoins de la compétition et de l'utilisation des installations. Au cours de la journée, une même équipe peut être amenée à jouer plusieurs fois sur un terrain qui, ensuite, ne sera plus nécessaire. Dans ce cas, l'organisation pourra demander à cette équipe de procéder au démontage du terrain concerné. Le fait qu'une équipe doive encore jouer un ou plusieurs matchs sur d'autres terrains ne la dispense pas de cette responsabilité. Si plusieurs terrains lui ont été attribués à démonter, elle devra tous les démonter, même si elle doit ensuite continuer à jouer ailleurs. Les deux joueurs restent responsables du démontage de l'ensemble des terrains qui leur auront été attribués, jusqu'à la fin de la journée.</p>
+      <p>Une traçabilité des demandes de démontage est mise en place (équipe, terrain, heure de la demande, réalisation) afin de vérifier objectivement, en fin de journée, que chaque équipe a réalisé les tâches qui lui ont été confiées. La restitution de la garantie repose sur les éléments d'émargement et de suivi établis par l'organisation. En cas de non-respect de l'une des conditions, la garantie de 5&nbsp;€ pourra ne pas être restituée.</p>
+      <p>Le bon déroulement d'une étape repose sur l'implication de l'ensemble des participants. La garantie de 5&nbsp;€ n'a pas vocation à constituer un coût supplémentaire pour les joueurs respectant leurs engagements : elle est entièrement récupérable en fin de journée.</p>
+    </div>
+
+    <div class="card sources" id="reg-sources">
+      <h2>Sources</h2>
+      <ul>
+        <li><b>Charte du beach-volley en Martinique</b> — Évolution du fonctionnement des étapes, saison 2026–2027 (document LMBV / organisation locale).</li>
+        <li><b>Règlement général du championnat de beach-volley</b> et <b>Règlement annuel des épreuves de beach-volley</b>, saison 2026/2027 (LMVB).</li>
+        <li><b>FIVB — Official Beach Volleyball Rules 2025–2028</b> (édition courante, approuvée par le 39<sup>e</sup> Congrès mondial FIVB 2024, à appliquer depuis le 1<sup>er</sup> janvier 2025). Page officielle : <a href="https://www.fivb.com/beach-volleyball/the-game/official-rules-of-the-games/" target="_blank" rel="noopener">fivb.com — Official Rules of the Games</a>. PDF anglais : <a href="https://www.fivb.com/wp-content/uploads/2025/02/FIVB-BeachVolleyball_Rules2025_2028-EN-v01.pdf" target="_blank" rel="noopener">FIVB-BeachVolleyball_Rules2025_2028-EN-v01.pdf</a>.</li>
+        <li><b>Version française</b> des mêmes règles, publiée pour le circuit français : <a href="https://www.ffvbbeach.org/ffvbapp/webcca/FIVB-BeachVolleyball_Rules_2025-2028-FR-v1.pdf" target="_blank" rel="noopener">Règles officielles de Beach Volleyball 2025–2028 (FR)</a>. La FFVolley les référence également dans ses <a href="https://extranet.ffvb.org/documents-ffvb/arbitrage/" target="_blank" rel="noopener">documents d'arbitrage</a> (« FIVB — Règles Officielles Beach Volley 2025-2028 ») et sur la page <a href="https://ffvolley.org/310-37-1-Le-Beach-Volley" target="_blank" rel="noopener">Le Beach Volley — ffvolley.org</a>.</li>
+      </ul>
+    </div>
+  </article>`;
+}
+
+function tabModalites() {
+  const m = doc.meta;
+  const tr = { ...C.defaultRules(m.sets), ...(m.rules || {}) };
+  const md = C.effectiveRules(cur());
+  const own = cur().modalites && cur().modalites.useTournament === false;
+  const teams = C.teamsOf(cur());
+  const order = (md.tiebreak || ["wins", "ratio", "h2h", "pf"]);
+  const tbList = order.map((id, i) => {
+    const opt = C.TIEBREAK_OPTS.find((o) => o.id === id);
+    if (!opt) return "";
+    return `<li data-tb="${id}"><span class="grow">${esc(opt.label)}</span>
+      <button type="button" class="icon" data-act="tb-up" ${i === 0 ? "disabled" : ""} aria-label="Monter">↑</button>
+      <button type="button" class="icon" data-act="tb-down" ${i === order.length - 1 ? "disabled" : ""} aria-label="Descendre">↓</button></li>`;
+  }).join("");
+  const rulesBlock = (prefix, r) => `
+    <h3>Poules</h3>
+    <div class="two"><div><label class="f">Points par set</label>${pointsField(prefix + "pointsPool", r.pointsPool)}</div>
+    <div><label class="f">Sets gagnants</label>${winSetsField(prefix + "winSetsPool", r.winSetsPool)}</div></div>
+    <h3>Tableau</h3>
+    <div class="two"><div><label class="f">Points par set</label>${pointsField(prefix + "pointsBracket", r.pointsBracket)}</div>
+    <div><label class="f">Sets gagnants</label>${winSetsField(prefix + "winSetsBracket", r.winSetsBracket)}</div></div>
+    <h3>Finales (demi, petite finale, finale)</h3>
+    <div class="two"><div><label class="f">Points par set</label>${pointsField(prefix + "pointsFinals", r.pointsFinals)}</div>
+    <div><label class="f">Sets gagnants</label>${winSetsField(prefix + "winSetsFinals", r.winSetsFinals)}</div></div>
+    <label class="f">Points du set décisif (si 2 sets gagnants)</label><input class="num" name="${prefix}tieBreak" type="number" min="1" max="99" value="${esc(r.tieBreak)}">
+    <h3>Poules et qualifications</h3>
+    <div class="two"><div><label class="f">Nombre de poules (vide = auto)</label><input class="num" name="${prefix}nPools" type="number" min="1" max="12" value="${r.nPools || ""}" placeholder="Auto"></div>
+    <div><label class="f">Taille visée des poules</label><select name="${prefix}poolTarget">${[3,4,5].map((n) => `<option value="${n}" ${+r.poolTarget === n ? "selected" : ""}>${n} équipes</option>`).join("")}</select></div></div>
+    <label class="f">Qualifié(e)s par poule pour le tableau (0 = tout le monde, dans l'ordre des poules)</label>
+    <input class="num" name="${prefix}qualifiers" type="number" min="0" max="5" value="${esc(r.qualifiers || 0)}">
+    <label class="f">Ordre des départages au classement de poule</label>
+    <ol class="list tb-order" data-tb-prefix="${prefix}">${tbList}</ol>
+    <input type="hidden" name="${prefix}tiebreak" value="${esc(order.join(","))}">`;
+  return `<form data-form="modalites" class="modalites-panel">
+  <div class="cols">
+    <div class="card"><h2>Paramètres du tournoi</h2>
+      <p class="muted small">Tu peux modifier tout ça à tout moment, même une fois les matchs commencés. Un aperçu te demandera confirmation s'il faut retirer une équipe ou recalculer le tableau.</p>
+      <label class="f">Nom du tournoi</label><input name="name" value="${esc(m.name)}" required>
+      <div class="two"><div><label class="f">Date</label><input name="date" type="date" value="${esc(m.date)}"></div>
+      <div><label class="f">Lieu</label><input name="place" value="${esc(m.place)}"></div></div>
+      <h3>Règles par défaut (les deux tableaux)</h3>
+      ${rulesBlock("t_", tr)}
+      <label class="check mt"><input type="checkbox" name="copyBoth" ${own ? "" : "checked"}> Appliquer aussi ces règles aux deux tableaux (F et M)</label>
+    </div>
+    <div class="card"><h2>Tableau ${esc(C.divLabel(ui.div))}</h2>
+      <label class="check"><input type="checkbox" name="useTournament" ${own ? "" : "checked"} data-ch="mod-use"> Utiliser les règles du tournoi pour ce tableau</label>
+      <div class="div-rules ${own ? "" : "dim"}">
+        ${rulesBlock("d_", md)}
+      </div>
+      <h3>Équipes de ce tableau (${teams.length})</h3>
+      <p class="muted small">Si une équipe se retire, enlève-la ici : le tableau à élimination se recadre tout seul, les exemptions sont réattribuées, et les scores déjà joués sont gardés quand les mêmes adversaires se retrouvent. Un récapitulatif te montre ce qui change avant de confirmer.</p>
+      ${teams.length ? `<ol class="list teams">${teams.map((tm, i) => `<li><span class="num-badge">${i + 1}</span><span class="grow">${esc(tm.name)}</span>
+        <button type="button" class="icon" data-act="team-up" data-id="${tm.id}" ${i === 0 ? "disabled" : ""} aria-label="Monter">↑</button>
+        <button type="button" class="icon" data-act="team-down" data-id="${tm.id}" ${i === teams.length - 1 ? "disabled" : ""} aria-label="Descendre">↓</button>
+        ${ui.armed === "delteam:" + tm.id ? `<button type="button" class="icon armed" data-act="team-del" data-id="${tm.id}">Suppr.?</button>` : `<button type="button" class="icon" data-act="arm" data-v="delteam:${tm.id}" aria-label="Retirer">✕</button>`}
+      </li>`).join("")}</ol>` : `<p class="muted">Aucune équipe inscrite dans ce tableau pour l'instant.</p>`}
+    </div>
+  </div>
+  <div class="card mt">
+    <div class="row"><button class="b" type="submit">Enregistrer les modalités</button>
+      ${undoStack.length ? `<button class="b sec" type="button" data-act="undo">Annuler la dernière modification</button>` : ""}</div>
+    <p class="muted small mt">Les changements passent tout de suite dans les poules, les classements, le tableau, les PDF et le direct public. La saisie des scores s'adapte au nouveau format (nombre de sets et points cibles).</p>
+  </div>
+  </form>`;
 }
 
 // ---------- Onglet Documents ----------
@@ -1036,34 +1533,34 @@ function tabDocs() {
 
 // ---------- Vues imprimables ----------
 function poolSheet(p, idx) {
-  const teams = C.poolTeams(doc, p.id), matches = C.poolMatches(doc, p.id), rank = C.rankPool(doc, p.id);
+  const teams = C.poolTeams(cur(), p.id), matches = C.poolMatches(cur(), p.id), rank = C.rankPool(cur(), p.id);
   const L = (id) => C.LETTERS[teams.findIndex((t) => t.id === id)] || "?";
-  const cat = doc.meta.category;
-  return `<section class="page portrait ${catClass(cat)}">
+  const cat = C.divLabel(ui.div);
+  return `<section class="page portrait ${ui.div === "M" ? "H" : "F"}">
     <div class="ps-head"><img src="/lmvb-logo.svg" alt=""><div><div class="ps-title">POULE ${esc(p.name)}</div><div class="ps-sub">Feuille de score — résultats</div></div></div>
     <div class="ps-bar"><span class="pill">TOURNOI ${esc(cat.toUpperCase())}</span> ${esc(doc.meta.name)} · Poule ${esc(p.name)}${p.court ? " · Terrain " + esc(p.court) : ""} · ${esc(fmtDate(doc.meta.date))}${doc.meta.place ? " — " + esc(doc.meta.place) : ""}</div>
     <h3>Noms des équipes</h3>
     <table class="ps"><thead><tr><th style="width:16mm">Équipe</th><th>Nom de l'équipe</th></tr></thead><tbody>${teams.map((t, i) => `<tr><td class="lt">${C.LETTERS[i]}</td><td><b>${esc(t.name)}</b></td></tr>`).join("")}</tbody></table>
     <h3>Matchs</h3>
     <table class="ps"><thead><tr><th>Tour / Heure</th><th>Terrain</th><th>Équipe</th><th>Score</th><th>Score</th><th>Équipe</th><th>Arbitrage</th></tr></thead><tbody>
-    ${matches.map((m, i) => { const sc = C.scoreOf(m.s, m.forfeit, doc.meta.sets); const sa = (m.s || []).filter((s) => s && s[0] !== "" && s[0] != null);
+    ${matches.map((m, i) => { const sc = C.scoreOf(m.s, m.forfeit, C.rulesOf(cur(), "pool")); const sa = (m.s || []).filter((s) => s && s[0] !== "" && s[0] != null);
       const cell = (k) => sc ? (m.forfeit ? (m.forfeit === (k ? "B" : "A") ? "forfait" : "") : sa.map((s) => s[k]).join(" / ")) : "";
       return `<tr><td class="c"><b>${i + 1}</b><br><span class="small">${esc(m.time || "")}</span></td><td class="c"><b>${esc(p.court || "")}</b></td>
-      <td class="c team ${sc && sc.winner === "A" ? "w" : ""}"><b>${L(m.a)}</b><br><span class="small">${esc(C.shortName(doc, m.a))}</span></td><td class="c score">${cell(0)}</td><td class="c score">${cell(1)}</td>
-      <td class="c team ${sc && sc.winner === "B" ? "w" : ""}"><b>${L(m.b)}</b><br><span class="small">${esc(C.shortName(doc, m.b))}</span></td><td class="c">${m.ref ? `<b>${L(m.ref)}</b><br><span class="small">${esc(C.shortName(doc, m.ref))}</span>` : ""}</td></tr>`; }).join("")}
+      <td class="c team ${sc && sc.winner === "A" ? "w" : ""}"><b>${L(m.a)}</b><br><span class="small">${esc(C.shortName(cur(), m.a))}</span></td><td class="c score">${cell(0)}</td><td class="c score">${cell(1)}</td>
+      <td class="c team ${sc && sc.winner === "B" ? "w" : ""}"><b>${L(m.b)}</b><br><span class="small">${esc(C.shortName(cur(), m.b))}</span></td><td class="c">${m.ref ? `<b>${L(m.ref)}</b><br><span class="small">${esc(C.shortName(cur(), m.ref))}</span>` : ""}</td></tr>`; }).join("")}
     </tbody></table>
     <h3>Classement final de la poule</h3>
     <table class="ps"><thead><tr><th>Équipe</th><th>V</th><th>D</th><th>Pts</th><th>PM</th><th>PE</th><th>Diff</th><th>Ratio</th><th>Rang</th></tr></thead><tbody>
-    ${rank.map((r) => `<tr><td class="lt2">${L(r.id)} — ${esc(C.shortName(doc, r.id))}</td><td class="c">${r.wins}</td><td class="c">${r.losses}</td><td class="c">${r.pts}</td><td class="c">${r.pf}</td><td class="c">${r.pa}</td><td class="c">${r.diff > 0 ? "+" : ""}${r.diff}</td><td class="c">${C.fmtRatio(r.ratio)}</td><td class="c"><b>${r.played ? r.rank : ""}</b></td></tr>`).join("")}
+    ${rank.map((r) => `<tr><td class="lt2">${L(r.id)} — ${esc(C.shortName(cur(), r.id))}</td><td class="c">${r.wins}</td><td class="c">${r.losses}</td><td class="c">${r.pts}</td><td class="c">${r.pf}</td><td class="c">${r.pa}</td><td class="c">${r.diff > 0 ? "+" : ""}${r.diff}</td><td class="c">${C.fmtRatio(r.ratio)}</td><td class="c"><b>${r.played ? r.rank : ""}</b></td></tr>`).join("")}
     </tbody></table>
-    <p class="small note2">${doc.meta.sets == 3 ? "Match en 2 sets gagnants de 21 points (3e set en 15)" : "Match en 1 set de 21 points"}. Victoire = 2 pts, défaite = 1 pt, forfait = 0. Diff = points marqués − points encaissés. Classement : victoires, puis ratio de points (marqués ÷ encaissés ; ∞ si aucun point encaissé), puis confrontation directe (RPE FFvolley, art. 43.5).</p>
+    <p class="small note2">${esc(formatRules(cur(), "pool"))}. Victoire = 2 pts, défaite = 1 pt, forfait = 0. Diff = points marqués − points encaissés. Classement : victoires, puis ratio de points (marqués ÷ encaissés ; ∞ si aucun point encaissé), puis confrontation directe (RPE FFvolley, art. 43.5).</p>
     <div class="pfoot"><span>LMVB · ${esc(doc.meta.name)} · ${esc(cat)} · Poule ${esc(p.name)}</span><span>Page ${idx}</span></div>
   </section>`;
 }
 function rankingSheet() {
-  const fr = C.finalRanking(doc), cat = doc.meta.category;
+  const fr = C.finalRanking(cur()), cat = C.divLabel(ui.div);
   const pod = fr.rows.filter((r) => r.place && r.place <= 3);
-  return `<section class="page portrait ${catClass(cat)}">
+  return `<section class="page portrait ${ui.div === "M" ? "H" : "F"}">
     <div class="ps-head"><img src="/lmvb-logo.svg" alt=""><div><div class="ps-title">${fr.complete ? "CLASSEMENT FINAL" : "CLASSEMENT PROVISOIRE"}</div><div class="ps-sub">${esc(doc.meta.name)}</div></div></div>
     <div class="ps-bar"><span class="pill">TOURNOI ${esc(cat.toUpperCase())}</span> ${esc(fmtDate(doc.meta.date))}${doc.meta.place ? " — " + esc(doc.meta.place) : ""}</div>
     ${pod.length ? `<div class="podline">${pod.map((r) => `<span><b>${r.place === 1 ? "1er" : r.place + "e"}</b> ${esc(r.name)}</span>`).join("")}</div>` : ""}
@@ -1071,21 +1568,35 @@ function rankingSheet() {
     <p class="small note2">J = matchs joués · V = gagnés · D = perdus · PM = points marqués · PE = points encaissés · Diff = PM − PE · Ratio = PM ÷ PE (∞ si aucun point encaissé) · Sets = gagnés-perdus · Moy. = points marqués par match. Poules et tableau compris.</p>
     <h3>Statistiques</h3>${statsBlock(fr)}
     <h3>Parcours dans le tableau</h3>
-    <table class="ps small"><tbody>${fr.rows.filter((r) => (doc.bracket.seeds || []).includes(r.id)).map((r) => `<tr><td style="width:45mm"><b>${esc(r.name)}</b></td><td>${pathText(fr.br, r.id) || "—"}</td></tr>`).join("")}</tbody></table>
+    <table class="ps small"><tbody>${fr.rows.filter((r) => (cur().bracket.seeds || []).includes(r.id)).map((r) => `<tr><td style="width:45mm"><b>${esc(r.name)}</b></td><td>${pathText(fr.br, r.id) || "—"}</td></tr>`).join("")}</tbody></table>
     <div class="pfoot"><span>LMVB · ${esc(doc.meta.name)} · ${esc(cat)}</span><span>Édité le ${new Date().toLocaleDateString("fr-FR")}</span></div>
   </section>`;
 }
 function renderPrint() {
-  const what = ui.print, pools = C.poolsOf(doc);
+  const what = ui.print, pools = C.poolsOf(cur());
   let pages = "";
   if (what === "pools" || what === "all") pages += pools.map((p, i) => poolSheet(p, i + 1)).join("") || `<section class="page portrait"><p>Aucune poule.</p></section>`;
   if (what === "bracket" || what === "all") {
-    const lay = layoutFor(C.specOf(doc));
+    const lay = layoutFor(C.specOf(cur()));
     const u = Math.min(297 / lay.pageW, 210 / lay.pageH);
     pages += `<section class="page landscape" style="--u:${u}mm">${bracketSheet(false)}</section>`;
   }
   if (what === "ranking" || what === "all") pages += rankingSheet();
   return `<div class="printbar no-print wrap"><button class="b sec" data-act="print-close">‹ Retour</button><button class="b" data-act="print-now">Imprimer / PDF</button><span class="muted small">Dans la fenêtre d'impression, choisis « Enregistrer au format PDF ».</span></div><div class="pages">${pages}</div>`;
+}
+
+
+function moveTiebreak(el, dir) {
+  const ol = el.closest(".tb-order");
+  if (!ol) return;
+  const li = el.closest("li");
+  const items = [...ol.querySelectorAll("li")];
+  const i = items.indexOf(li), j = i + dir;
+  if (i < 0 || j < 0 || j >= items.length) return;
+  if (dir < 0) ol.insertBefore(li, items[j]);
+  else ol.insertBefore(items[j], li);
+  const hidden = ol.parentElement.querySelector(`input[name="${ol.dataset.tbPrefix}tiebreak"]`);
+  if (hidden) hidden.value = [...ol.querySelectorAll("li")].map((x) => x.dataset.tb).join(",");
 }
 
 // ---------------- Actions ----------------
@@ -1105,24 +1616,35 @@ function swapOrder(list, id, dir, key) {
   commit((d) => { list.forEach((t, k) => (d.teams[t.id][key] = k)); d.teams[a.id][key] = j; d.teams[b.id][key] = i; });
 }
 const actions = {
-  tab: (v) => { ui.tab = v; ui.armed = null; const url = ui.page === "live" && doc ? `/live/${doc.id}#/${v}` : (readOnly && location.hash.startsWith("#/r/") ? location.hash.replace(/^(#\/r\/[^/]+).*/, `$1/${v}`) : `#/t/${doc.id}/${v}`); history.replaceState(null, "", url); render(); window.scrollTo(0, 0); },
+  tab: (v) => { ui.tab = v; ui.armed = null; history.replaceState(null, "", tabUrl(v)); render(); window.scrollTo(0, 0); },
+  div: (v) => { ui.div = v === "F" ? "F" : "M"; ui.editPair = null; ui.armed = null; history.replaceState(null, "", tabUrl()); render(); window.scrollTo(0, 0); },
+  undo: () => undoLast(),
+  "confirm-cancel": () => { ui.confirm = null; render(); },
+  "confirm-ok": () => { const fn = ui.confirm && ui.confirm.apply; ui.confirm = null; if (fn) fn(); else render(); },
+  "tb-up": (_, el) => moveTiebreak(el, -1),
+  "tb-down": (_, el) => moveTiebreak(el, 1),
 
   arm: (v) => {
     if (ui.armed === v) { ui.armed = null; return doArmed(v); }
     ui.armed = v; render(); clearTimeout(ui.armTimer); ui.armTimer = setTimeout(() => { if (ui.armed === v) { ui.armed = null; render(); } }, 4000);
   },
-  "team-up": (_, el) => swapOrder(C.teamsOf(doc), el.dataset.id, -1, "order"),
-  "team-down": (_, el) => swapOrder(C.teamsOf(doc), el.dataset.id, 1, "order"),
-  "team-del": (_, el) => { ui.armed = null; doArmed("delteam:" + el.dataset.id); },
+  "team-up": (_, el) => swapOrder(C.teamsOf(cur()), el.dataset.id, -1, "order"),
+  "team-down": (_, el) => swapOrder(C.teamsOf(cur()), el.dataset.id, 1, "order"),
+  "team-del": (_, el) => { ui.armed = null; if (hasProgress()) return previewTeamRemoval(el.dataset.id); doArmed("delteam:" + el.dataset.id); },
   "player-del": (_, el) => { ui.armed = null; doArmed("delplayer:" + el.dataset.id); },
-  "inspair-del": (_, el) => { ui.armed = null; doArmed("delinspair:" + el.dataset.id); },
+  "inspair-del": (_, el) => {
+    ui.armed = null;
+    const p = cur().pairs[el.dataset.id];
+    if (p && p.teamId && hasProgress()) return previewTeamRemoval(p.teamId);
+    doArmed("delinspair:" + el.dataset.id);
+  },
   "pair-edit": (_, el) => { ui.editPair = el.dataset.id; render(); },
   "pair-cancel": () => { ui.editPair = null; render(); },
   "bracket-auto": () => commit((d) => { d.bracket.nTeams = null; d.bracket.size = null; }),
   "reuse-pairs": () => doArmed("reuse-pairs"),
   seedinsc: () => doArmed("seedinsc"),
   genpools: () => doArmed("genpools"),
-  "pt-up": (_, el) => { const t = doc.teams[el.dataset.id]; swapOrder(C.poolTeams(doc, t.poolId), el.dataset.id, -1, "poolOrder"); },
+  "pt-up": (_, el) => { const t = cur().teams[el.dataset.id]; swapOrder(C.poolTeams(cur(), t.poolId), el.dataset.id, -1, "poolOrder"); },
   "pt-remove": (_, el) => commit((d) => { const t = d.teams[el.dataset.id]; const pid = t.poolId; delete t.poolId; for (const [id, m] of Object.entries(d.matches)) if (m.poolId === pid && (m.a === t.id || m.b === t.id)) delete d.matches[id]; }),
   "pm-del": (_, el) => commit((d) => delete d.matches[el.dataset.id]),
   "pm-add": (_, el) => { const pid = el.dataset.id, a = document.getElementById("nm-a-" + pid).value, b = document.getElementById("nm-b-" + pid).value; if (!a || !b || a === b) return toast("Choisis deux équipes différentes"); commit((d) => { d.matches[C.uid("m")] = { poolId: pid, a, b, s: [], order: nextOrder(Object.fromEntries(Object.entries(d.matches).filter(([, m]) => m.poolId === pid))) }; }); },
@@ -1136,12 +1658,12 @@ const actions = {
   bm: (v) => openMatchSheet(+v),
   "sheet-close": () => closeSheet(),
   "bm-save": (v) => {
-    const m = +v, br = C.resolveBracket(doc), r = br.res[m];
-    const rows = doc.meta.sets == 3 ? 3 : 1, s = [];
+    const m = +v, br = C.resolveBracket(cur()), r = br.res[m];
+    const spec = C.specOf(cur()); const brRules = C.rulesOf(cur(), (spec.demi.includes(+v) || +v === spec.finale || +v === spec.third) ? "finals" : "bracket"); const rows = C.setSlots(brRules), s = [];
     for (let i = 0; i < rows; i++) { const a = document.getElementById(`bs-${i}-0`).value, b = document.getElementById(`bs-${i}-1`).value; if (a !== "" || b !== "") s.push([a === "" ? "" : +a, b === "" ? "" : +b]); }
     const forfeit = document.getElementById("bs-ff").value || null;
     const time = document.getElementById("bs-time").value.trim(), court = document.getElementById("bs-court").value.trim();
-    if (!forfeit && !C.scoreOf(s, null, doc.meta.sets)) { document.getElementById("bs-err").textContent = "Score incomplet : saisis au moins un set avec un vainqueur (ou un forfait)."; return; }
+    if (!forfeit && !C.scoreOf(s, null, brRules)) { document.getElementById("bs-err").textContent = "Score incomplet selon le format (" + formatRules(cur(), (spec.demi.includes(+v) || +v === spec.finale || +v === spec.third) ? "finals" : "bracket") + ")."; return; }
     commit((d) => { d.bracket.results = d.bracket.results || {}; d.bracket.info = d.bracket.info || {}; d.bracket.results[m] = { a: r.a, b: r.b, s, forfeit }; d.bracket.info[m] = { time, court, live: false }; });
     closeSheet(); toast(`M${m} enregistré`);
   },
@@ -1159,7 +1681,7 @@ const actions = {
   export: () => {
     const blob = new Blob([JSON.stringify(doc, null, 1)], { type: "application/json" });
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
-    a.download = `${(doc.meta.name || "tournoi").replace(/[^\p{L}\p{N}]+/gu, "-")}-${doc.meta.category}.json`; a.click();
+    a.download = `${(doc.meta.name || "tournoi").replace(/[^\p{L}\p{N}]+/gu, "-")}.json`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   },
 };
@@ -1189,15 +1711,15 @@ function doArmed(key) {
     delete db.players[id];
     db.userTouched = true; annuaire.save(db); return render();
   }
-  if (k === "delinspair") return commit((d) => { deleteInscription(d, id); ui.editPair = null; });
+  if (k === "delinspair") return commit((d) => { const p = d.pairs[id]; const tid = p && p.teamId; deleteInscription(d, id); if (tid) resizeBracketPreserving(d); ui.editPair = null; }, { undo: "Retrait de paire" });
   if (k === "reuse-pairs") {
-    const src = lastTournamentWithPairs(doc.id, doc.meta.category);
+    const src = lastTournamentWithPairs(doc.id, ui.div);
     if (!src) return toast("Aucun tournoi précédent avec des paires");
     return commit((d) => {
       Object.keys(d.pairs || {}).forEach((pid) => deleteInscription(d, pid));
       const db = annuaire.load();
       let n = 0;
-      C.pairsOf(src).forEach((p) => {
+      C.pairsOf(src.view).forEach((p) => {
         if (p.a && p.b && db.players[p.a] && db.players[p.b]) {
           const err = addInscription(d, p.a, p.b, p.name);
           if (!err) n++;
@@ -1206,25 +1728,17 @@ function doArmed(key) {
       toast(n ? `${n} paire${n > 1 ? "s" : ""} reprise${n > 1 ? "s" : ""}` : "Aucune paire n'a pu être reprise");
     });
   }
-  if (k === "delteam") return commit((d) => {
-    const t = d.teams[id];
-    if (t && t.pairId) deleteInscription(d, t.pairId);
-    else {
-      delete d.teams[id];
-      for (const [mid, m] of Object.entries(d.matches)) if (m.a === id || m.b === id) delete d.matches[mid];
-      d.bracket.seeds = (d.bracket.seeds || []).map((s) => (s === id ? null : s));
-    }
-  });
+  if (k === "delteam") return commit((d) => { removeTeamAndResize(d, id); }, { undo: "Retrait d'équipe" });
   if (k === "delpool") return commit((d) => { delete d.pools[id]; for (const t of Object.values(d.teams)) if (t.poolId === id) delete t.poolId; for (const [mid, m] of Object.entries(d.matches)) if (m.poolId === id) delete d.matches[mid]; });
   if (k === "regen") return commit((d) => regenPoolMatches(d, id));
   if (k === "genpools") {
-    const teams = C.teamsOf(doc), n = Math.max(1, ui.nPools || Math.round(teams.length / 4));
+    const teams = C.teamsOf(cur()), n = Math.max(1, ui.nPools || C.effectiveRules(cur()).nPools || Math.round(teams.length / (C.effectiveRules(cur()).poolTarget || 4)));
     const groups = C.snakePools(teams.map((t) => t.id), n, ui.mode || "snake");
     const courts = (ui.courts || "").split(",").map((s) => s.trim());
     return commit((d) => {
       d.pools = {}; d.matches = {};
       groups.forEach((ids, i) => { const pid = C.uid("p"); d.pools[pid] = { name: String(i + 1), court: courts[i] || "", order: i }; ids.forEach((tid, k) => { d.teams[tid].poolId = pid; d.teams[tid].poolOrder = k; }); regenPoolMatches(d, pid); });
-      ui.tab = "poules"; history.replaceState(null, "", `#/t/${d.id}/poules`);
+      ui.tab = "poules"; history.replaceState(null, "", tabUrl("poules"));
     });
   }
   if (k === "seedpools") return commit((d) => { const o = C.crossPoolOrder(d), size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => o[i] || null); d.bracket.results = {}; });
@@ -1257,11 +1771,41 @@ document.addEventListener("submit", (e) => {
     return;
   }
   if (f.dataset.form === "create") {
-    if (!data.category || !data.sets || !data.name.trim()) return toast("Indique le nom, la catégorie et le format");
+    if (!data.name.trim()) return toast("Indique le nom du tournoi");
     const d = C.emptyDoc(C.uid("x"));
-    Object.assign(d.meta, { name: data.name.trim(), category: data.category, date: data.date, place: (data.place || "").trim(), sets: +data.sets });
-    store.save(d); location.hash = `#/t/${d.id}/inscriptions`;
+    const sets = +data.sets || 1;
+    const rules = C.defaultRules(sets);
+    Object.assign(d.meta, { name: data.name.trim(), date: data.date || "", place: (data.place || "").trim(), sets, rules });
+    d.divisions.F.modalites = { ...rules, useTournament: true };
+    d.divisions.M.modalites = { ...rules, useTournament: true };
+    store.save(d); location.hash = `#/t/${d.id}/inscriptions/M`;
     if (getCode()) { doc = d; schedulePush(); }
+  } else if (f.dataset.form === "modalites") {
+    const tourneyRules = rulesFromForm(data, "t");
+    const divRules = rulesFromForm(data, "d");
+    const useT = !!data.useTournament;
+    const copyBoth = !!data.copyBoth;
+    commit((d) => {
+      d.meta.name = (data.name || "").trim() || d.meta.name;
+      d.meta.date = data.date || "";
+      d.meta.place = (data.place || "").trim();
+      d.meta.rules = { ...tourneyRules, useTournament: true };
+      d.meta.sets = tourneyRules.winSetsPool === 2 ? 3 : 1;
+      const applyTo = (view, rules, inherit) => {
+        view.modalites = { ...rules, useTournament: inherit };
+        const n = C.pairsOf(view).length || C.teamsOf(view).length;
+        if (rules.nPools) ui.nPools = rules.nPools;
+        else if (rules.poolTarget && n) ui.nPools = Math.max(1, Math.round(n / rules.poolTarget));
+      };
+      if (copyBoth) {
+        applyTo(C.bindDoc(doc, "F"), tourneyRules, true);
+        applyTo(C.bindDoc(doc, "M"), tourneyRules, true);
+      } else if (useT) {
+        applyTo(d, tourneyRules, true);
+      } else {
+        applyTo(d, divRules, false);
+      }
+    }, { undo: "Modalités" });
   } else if (f.dataset.form === "addteam") { addTeams([data.name]); setTimeout(() => document.querySelector('form[data-form="addteam"] input')?.focus(), 0); }
   else if (f.dataset.form === "bulk") addTeams(String(data.list).split(/\r?\n/));
   else if (f.dataset.form === "addpool") commit((d) => { const pid = C.uid("p"); d.pools[pid] = { name: data.name.trim(), court: (data.court || "").trim(), order: nextOrder(d.pools) }; });
@@ -1290,11 +1834,21 @@ function readSets(kind, id) {
   return sets;
 }
 document.addEventListener("change", (e) => {
+  if (e.target.matches?.("[data-points]")) {
+    const custom = e.target.value === "custom";
+    const inp = e.target.parentElement?.querySelector("input[type=number]");
+    if (inp) inp.hidden = !custom;
+    return;
+  }
+  if (e.target.dataset?.ch === "mod-use") {
+    e.target.closest("form")?.querySelector(".div-rules")?.classList.toggle("dim", e.target.checked);
+    return;
+  }
   const el = e.target, ch = el.dataset?.ch; if (!ch) return;
   const id = el.dataset.id;
   if (ch === "import") {
     const file = el.files[0]; if (!file) return;
-    file.text().then((t) => { const d = JSON.parse(t); if (!d || !d.meta || !d.teams) throw new Error(); if (!d.id) d.id = C.uid("x"); if (store.load(d.id)) d.id = C.uid("x"); store.save(d); location.hash = `#/t/${d.id}/inscriptions`; }).catch(() => toast("Fichier non reconnu"));
+    file.text().then((txt) => { const d = JSON.parse(txt); if (!d || !d.meta || !(d.teams || d.divisions)) throw new Error(); if (!d.id) d.id = C.uid("x"); if (store.load(d.id)) d.id = C.uid("x"); store.save(normalizeDoc(d)); location.hash = `#/t/${d.id}/inscriptions`; }).catch(() => toast("Fichier non reconnu"));
     return;
   }
   if (ch === "meta") return commit((d) => { d.meta[el.dataset.k] = el.dataset.k === "sets" ? +el.value : el.value; });
@@ -1307,11 +1861,11 @@ document.addEventListener("change", (e) => {
   });
   if (ch === "nteams") {
     const v = el.value === "" ? null : Math.max(2, Math.min(32, +el.value || 0));
-    return commit((d) => { d.bracket.nTeams = v; const size = C.sizeOf(d); const cur = d.bracket.seeds || []; d.bracket.seeds = Array.from({ length: size }, (_, i) => cur[i] || null); });
+    return commit((d) => { d.bracket.nTeams = v; resizeBracketPreserving(d); }, { undo: "Taille du tableau" });
   }
   if (ch === "bsize") {
     const v = el.value === "8" || el.value === "16" || el.value === "32" ? +el.value : null;
-    return commit((d) => { d.bracket.size = v; const size = C.sizeOf(d); const cur = d.bracket.seeds || []; d.bracket.seeds = Array.from({ length: size }, (_, i) => cur[i] || null); });
+    return commit((d) => { d.bracket.size = v; resizeBracketPreserving(d); }, { undo: "Taille du tableau" });
   }
   if (ch === "npools") { ui.nPools = Math.max(1, Math.min(12, +el.value || 1)); return render(); }
   if (ch === "courts") { ui.courts = el.value; return; }
@@ -1319,7 +1873,7 @@ document.addEventListener("change", (e) => {
   if (ch === "pool-name") return commit((d) => { if (el.value.trim()) d.pools[id].name = el.value.trim(); });
   if (ch === "pool-court") return commit((d) => { d.pools[id].court = el.value.trim(); });
   if (ch === "pt-add") return el.value && commit((d) => { const t = d.teams[el.value]; t.poolId = id; t.poolOrder = C.poolTeams(d, id).length; });
-  if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); if (C.scoreOf(d.matches[id].s, d.matches[id].forfeit, d.meta.sets)) d.matches[id].live = false; }, { silent: !C.scoreOf(readSets("pm", id), null, doc.meta.sets) });
+  if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); if (C.scoreOf(d.matches[id].s, d.matches[id].forfeit, C.rulesOf(d, "pool"))) d.matches[id].live = false; }, { silent: !C.scoreOf(readSets("pm", id), null, C.rulesOf(cur(), "pool")) });
   if (ch === "pm-time") return commit((d) => { d.matches[id].time = el.value.trim(); }, { silent: true });
   if (ch === "pm-ff") return commit((d) => { d.matches[id].forfeit = el.value || null; });
   if (ch === "seed") return commit((d) => { const size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => (d.bracket.seeds || [])[i] || null); d.bracket.seeds[+el.dataset.i] = el.value || null; });

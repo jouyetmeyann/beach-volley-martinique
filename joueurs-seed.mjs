@@ -1,9 +1,6 @@
 // Liste officielle du 22 nov. 2026, d'après data.py (outils/src) et les
 // corrections du README LMBV (Becrit Véronique, Hardy-Dessources, etc.).
-// On n'invente rien : le seul doute est signalé par un drapeau.
-
-export const VALURTA_FLAG = "partenaire d'Antonella Valurta à confirmer (Brunel Jennifer selon une source, Honrubia selon une autre ; prénom Jennifer non confirmé)";
-
+// Les joueuses et joueurs sont enregistrés individuellement, sans paires figées.
 function p(id, nom, prenom, category, flag) {
   return { id, nom, prenom, category, flag: flag || "" };
 }
@@ -11,7 +8,6 @@ export const SEED_PLAYERS = [
   p("f-kaltenbacher-julie", "Kaltenbacher", "Julie", "F"),
   p("f-nold-camille", "Nold", "Camille", "F"),
   p("f-valurta-antonella", "Valurta", "Antonella", "F"),
-  p("f-valurta-partenaire", "", "", "F", VALURTA_FLAG),
   p("f-choux-cristelle-katia", "Choux", "Cristelle-Katia", "F"),
   p("f-frydman-sarah", "Frydman", "Sarah", "F"),
   p("f-gossel-yvette", "Gossel", "Yvette", "F"),
