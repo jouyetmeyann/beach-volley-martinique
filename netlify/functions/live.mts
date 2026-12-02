@@ -36,17 +36,31 @@ type IndexItem = {
   date: string;
   place: string;
   updated: number;
+  teamsF?: number;
+  teamsM?: number;
 };
 
-function itemOf(doc: { id: string; meta?: Record<string, unknown> }): IndexItem {
+function divCount(doc: Record<string, unknown>, key: string) {
+  const divisions = doc.divisions as Record<string, { pairs?: Record<string, unknown>; teams?: Record<string, unknown> }> | undefined;
+  const s = divisions?.[key];
+  if (!s) return 0;
+  const np = Object.keys(s.pairs || {}).length;
+  return np || Object.keys(s.teams || {}).length;
+}
+
+function itemOf(doc: { id: string; meta?: Record<string, unknown>; divisions?: unknown; teams?: Record<string, unknown> }): IndexItem {
   const m = doc.meta || {};
+  const teamsF = doc.divisions ? divCount(doc, "F") : 0;
+  const teamsM = doc.divisions ? divCount(doc, "M") : Object.keys(doc.teams || {}).length;
   return {
     id: doc.id,
     name: String(m.name || ""),
-    category: String(m.category || ""),
+    category: "Masculin / Féminin",
     date: String(m.date || ""),
     place: String(m.place || ""),
     updated: Number(m.updated || Date.now()),
+    teamsF,
+    teamsM,
   };
 }
 
