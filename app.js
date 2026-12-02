@@ -4,15 +4,15 @@ import { seedDatabase } from "./joueurs-seed.mjs";
 const $app = document.getElementById("app");
 const $sheet = document.getElementById("sheet");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const VER = "v8";
-const PREV_VERS = ["v7", "v6", "v5"];
+const VER = "v9";
+const PREV_VERS = ["v8", "v7", "v6", "v5"];
 const IDX = `lmbv:${VER}:index`, KEY = (id) => `lmbv:${VER}:t:${id}`, PDB = `lmbv:${VER}:players`;
 const CODE_KEY = "lmbv:organiser-code";
 const readJson = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 function normalizeDoc(d) {
   if (!d) return d;
   C.ensureDivisions(d);
-  d.version = 8;
+  d.version = 9;
   return d;
 }
 
@@ -357,14 +357,57 @@ function confirmBox() {
 // ---------------- Direct en ligne (Function + Blobs) ----------------
 const getCode = () => { try { return localStorage.getItem(CODE_KEY) || ""; } catch { return ""; } };
 const setCode = (c) => { try { if (c) localStorage.setItem(CODE_KEY, c.trim()); else localStorage.removeItem(CODE_KEY); } catch {} };
-async function api(path, { method = "GET", body, code } = {}) {
+async function rawApi(url, { method = "GET", body, code } = {}) {
   const headers = { accept: "application/json" };
   if (body != null) headers["content-type"] = "application/json";
   const c = code !== undefined ? code : getCode();
   if (c) headers["x-organiser-code"] = c;
-  const res = await fetch(`/api/live${path}`, { method, headers, body: body != null ? JSON.stringify(body) : undefined, cache: "no-store" });
+  const res = await fetch(url, { method, headers, body: body != null ? JSON.stringify(body) : undefined, cache: "no-store" });
   const data = await res.json().catch(() => ({}));
   return { ok: res.ok, status: res.status, data };
+}
+async function api(path, opts) { return rawApi(`/api/live${path}`, opts); }
+
+const DEFAULT_SECTIONS = { general: true, etape1: true, etape2: true, etape3: true, reglement: true, calendrier: true, live: true };
+const SECTION_LABELS = { general: "Classement général", etape1: "Tournoi 1", etape2: "Tournoi 2", etape3: "Tournoi 3", reglement: "Règlement & charte", calendrier: "Calendrier", live: "Direct" };
+let site = { open: true, sections: { ...DEFAULT_SECTIONS }, content: null, loaded: false, asOrganiser: false, maintenance: false };
+
+async function fetchSite() {
+  try {
+    const { status, data } = await rawApi("/api/public?t=" + Date.now());
+    const open = data && data.open !== false;
+    site = {
+      open,
+      sections: { ...DEFAULT_SECTIONS, ...((data && data.sections) || {}) },
+      content: (data && data.content) || null,
+      loaded: true,
+      asOrganiser: !!(data && data.asOrganiser),
+      maintenance: !!(data && (data.maintenance || data.open === false)),
+      updated: (data && data.updated) || 0,
+      offline: false,
+    };
+    if (status === 403 && data && data.open === false) site.maintenance = true;
+  } catch {
+    site = { ...site, loaded: true, offline: true };
+  }
+  return site;
+}
+function publicLocked() { return site.maintenance && !site.asOrganiser; }
+function sectionOn(key) { return site.asOrganiser || (site.open && site.sections[key] !== false); }
+async function saveAccess(patch) {
+  const body = { open: "open" in patch ? patch.open : site.open, sections: { ...site.sections, ...(patch.sections || {}) } };
+  const { ok, status, data } = await rawApi("/api/public", { method: "PUT", body });
+  if (status === 401) { ui.cloud = "auth"; toast("Code organisateur refusé"); render(); return false; }
+  if (!ok) { toast("Enregistrement impossible"); return false; }
+  site.open = data.open !== false;
+  site.sections = { ...DEFAULT_SECTIONS, ...(data.sections || {}) };
+  site.content = data.content || site.content;
+  site.asOrganiser = true;
+  site.maintenance = !site.open;
+  site.updated = data.updated || Date.now();
+  toast(site.open ? "Accès public activé" : "Site en maintenance pour le public");
+  render();
+  return true;
 }
 let pushTimer = null, pollTimer = null;
 function schedulePush() {
@@ -435,8 +478,24 @@ function parseRoute() {
     return { kind: "live", id: parts[1] || "", tab, div };
   }
   if (q.has("live")) return { kind: "live", id: q.get("live") || "", tab: "poules", div: "" };
+  const parts = path.split("/").filter(Boolean);
+  const root = parts[0] || "";
   const [kind, a, b, c] = hash.split("/");
-  return { kind: kind || "home", a, b, div: c === "F" || c === "M" ? c : "" };
+  const hashRoute = () => {
+    if (kind === "classement") return { kind: "classement", a: a || "general", div: b === "F" || b === "M" ? b : "" };
+    if (kind === "calendrier") return { kind: "calendrier" };
+    if (kind === "reglement") return { kind: "reglement" };
+    if (kind === "orga") return { kind: "orga" };
+    if (kind === "t") return { kind: "t", a, b, div: c === "F" || c === "M" ? c : "" };
+    if (kind === "joueurs") return { kind: "joueurs" };
+    if (kind === "r") return { kind: "r", a, b, div: c === "F" || c === "M" ? c : "" };
+    return null;
+  };
+  if (root === "classement") return { kind: "classement", a: parts[1] || a || "general", div: parts[2] || (b === "F" || b === "M" ? b : "") };
+  if (root === "calendrier") return { kind: "calendrier" };
+  if (root === "reglement") return { kind: "reglement" };
+  if (root === "orga") return hashRoute() && kind !== "orga" ? hashRoute() : { kind: "orga" };
+  return hashRoute() || { kind: "player" };
 }
 
 // ---------------- Lien public (données compressées dans l'adresse) ----------------
@@ -459,6 +518,17 @@ async function route() {
   stopPoll();
   ui.print = null; closeSheet();
   const r = parseRoute();
+  const needsSite = ["player", "classement", "calendrier", "reglement", "live", "orga", "r"].includes(r.kind);
+  if (needsSite) await fetchSite();
+  if (publicLocked() && ["player", "classement", "calendrier", "reglement", "live", "r"].includes(r.kind)) {
+    readOnly = true; doc = null; ui.page = "maintenance";
+    render(); return;
+  }
+  if (r.kind === "player") { doc = null; readOnly = true; ui.page = "player"; render(); return; }
+  if (r.kind === "classement") { doc = null; readOnly = true; ui.page = "classement"; ui.classement = r.a || "general"; if (r.div) ui.div = r.div; render(); return; }
+  if (r.kind === "calendrier") { doc = null; readOnly = true; ui.page = "calendrier"; render(); return; }
+  if (r.kind === "reglement") { doc = null; readOnly = true; ui.page = "reglement"; render(); return; }
+  if (r.kind === "orga") { doc = null; readOnly = false; ui.page = "home"; render(); return; }
   if (r.kind === "live") {
     readOnly = true; ui.page = "live"; ui.tab = r.tab || "poules"; ui.liveId = r.id; if (r.div) ui.div = r.div;
     if (!r.id) {
@@ -471,6 +541,8 @@ async function route() {
       const { ok, data } = await api("/" + encodeURIComponent(r.id));
       if (!ok || !data.doc) {
         doc = null;
+        if (data && data.maintenance && !site.asOrganiser) { ui.page = "maintenance"; render(); return; }
+        if (data && (data.hidden === "live" || data.maintenance)) { render(); return; }
         $app.innerHTML = `<header class="top"><div class="top-row wrap"><a href="/live" class="back">‹</a><h1>Tournoi introuvable</h1></div></header><main class="wrap"><div class="card"><p>Ce lien en direct ne correspond à aucun tournoi publié, ou il a été retiré.</p><p><a class="b sec" href="/live">Voir les tournois en direct</a></p></div></main>`;
         return;
       }
@@ -485,7 +557,7 @@ async function route() {
   }
   if (r.kind === "t" && r.a) {
     const d = store.load(r.a);
-    if (!d) { location.hash = "#/"; return; }
+    if (!d) { location.href = "/orga"; return; }
     doc = d; readOnly = false; ui.page = "tournoi"; ui.tab = r.b || ui.tab || "inscriptions";
     if (r.div) ui.div = r.div;
     else {
@@ -507,7 +579,7 @@ async function route() {
     catch { doc = null; readOnly = true; $app.innerHTML = `<main class="wrap"><div class="card"><h2>Lien invalide</h2><p>Ce lien de résultats est incomplet. Demande un nouveau lien à l'organisation.</p></div></main>`; return; }
   } else if (r.kind === "joueurs") {
     doc = null; readOnly = false; ui.page = "joueurs";
-  } else { doc = null; readOnly = false; ui.page = "home"; }
+  } else { doc = null; readOnly = true; ui.page = "player"; }
   render();
 }
 window.addEventListener("hashchange", route);
@@ -520,6 +592,11 @@ function render() {
   const ae = document.activeElement, fsel = ae && ae.dataset && ae.dataset.ch ? `[data-ch="${ae.dataset.ch}"]` + ["id", "i", "side", "k"].filter((k) => ae.dataset[k] != null).map((k) => `[data-${k}="${ae.dataset[k]}"]`).join("") : null;
   document.body.dataset.mode = readOnly ? "public" : "org";
   if (ui.print) $app.innerHTML = renderPrint();
+  else if (ui.page === "maintenance") $app.innerHTML = renderMaintenance();
+  else if (ui.page === "player") $app.innerHTML = renderPlayerHome();
+  else if (ui.page === "classement") $app.innerHTML = renderClassement();
+  else if (ui.page === "calendrier") $app.innerHTML = renderCalendrier();
+  else if (ui.page === "reglement") $app.innerHTML = renderPublicReglement();
   else if (ui.page === "joueurs") $app.innerHTML = renderJoueurs();
   else if (ui.page === "live" && !doc) $app.innerHTML = renderLiveList();
   else if (!doc) $app.innerHTML = renderHome();
@@ -573,13 +650,150 @@ function divSummary() {
   }).join(" · ");
 }
 
+
+function playerNav(active) {
+  const items = [["/", "Accueil", "player"], ["/classement", "Classements", "classement"], ["/live", "Direct", "live"], ["/calendrier", "Calendrier", "calendrier"], ["/reglement", "Règlement", "reglement"]];
+  return `<nav class="player-nav" aria-label="Espace joueurs et joueuses">${items.map(([href, label, k]) => `<a href="${href}" class="${active === k ? "on" : ""}">${label}</a>`).join("")}</nav>`;
+}
+function playerChrome(title, active, sub = "") {
+  const banner = site.asOrganiser && site.maintenance ? `<div class="banner preview-banner">Aperçu organisateur : le site est en maintenance pour le public.</div>` : "";
+  const off = site.asOrganiser && site.open && active && !sectionOn(active === "classement" ? (ui.classement === "general" || !ui.classement ? "general" : "etape" + ui.classement) : active === "reglement" ? "reglement" : active === "calendrier" ? "calendrier" : active === "live" ? "live" : "") && active !== "player"
+    ? `<div class="banner">Cette rubrique est masquée pour le public (réglage organisateur).</div>` : "";
+  return `<header class="top"><div class="wrap"><div class="top-row"><a href="/"><img src="/lmvb-logo.svg" alt="LMBV" class="logo"></a><h1>${title}</h1></div>${sub ? `<p class="sub">${sub}</p>` : ""}${playerNav(active)}</div></header>${banner}${off}`;
+}
+function hiddenSection(label) {
+  return `<main class="wrap"><div class="card"><h2>${esc(label)}</h2><p>Cette rubrique n'est pas disponible pour le moment. Revenez un peu plus tard.</p><p><a class="b sec" href="/">Retour à l'accueil</a></p></div></main>`;
+}
+function renderMaintenance() {
+  return `
+  <header class="top"><div class="wrap"><div class="top-row"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMBV · Beach-volley Martinique</h1></div></div></header>
+  <main class="wrap">
+    <div class="card maintenance-card">
+      <p class="live-kicker">Championnat de Martinique · saison 2026-2027</p>
+      <h2>Site en maintenance, revenez bientôt</h2>
+      <p>L'espace joueurs et joueuses est temporairement fermé, le temps d'une mise à jour. Merci de votre patience.</p>
+    </div>
+    <div class="card">
+      <h3>Espace organisateur</h3>
+      ${getCode() ? `<p class="ok-msg">Code mémorisé. <a href="/orga">Ouvrir l'espace organisateur</a></p>` : `<p class="muted small">Si tu organises le tournoi, entre le code pour accéder au site et prévisualiser les pages.</p>
+        <form data-form="orgcode" class="row mt"><input class="grow" name="code" type="password" autocomplete="off" spellcheck="false" placeholder="Code organisateur" required><button class="b">Entrer</button></form>
+        ${ui.cloud === "auth" ? `<p class="err">Ce code a été refusé.</p>` : ""}`}
+    </div>
+  </main>`;
+}
+function renderPlayerHome() {
+  const season = (site.content && site.content.season) || { title: "Championnat de Martinique de Beach-Volley", season: "2026-2027" };
+  const tile = (href, kicker, title, text, section, cls = "") => {
+    const on = sectionOn(section);
+    const hrefOn = on || site.asOrganiser ? href : href;
+    return `<a class="home-tile ${cls} ${on ? "" : "is-off"}" href="${hrefOn}"><span class="kicker">${kicker}</span><strong>${title}</strong><span class="muted small">${on ? text : "Rubrique masquée pour le moment."}</span></a>`;
+  };
+  return `
+  ${playerChrome("Beach-volley Martinique", "player", season.title + " · saison " + season.season)}
+  <main class="wrap player-home">
+    <p class="lede">Tout ce qui était partagé dans le groupe — classements, règlement, calendrier et direct — est réuni ici, pour les joueuses, les joueurs et le public.</p>
+    <div class="tile-grid">
+      ${tile("/classement", "Classement", "Classement général", "Championnat, tableaux féminin et masculin.", "general", "tile-lg")}
+      ${tile("/classement/1", "Étape 1", "Tournoi 1", "Classement de la 1re étape.", "etape1")}
+      ${tile("/classement/2", "Étape 2", "Tournoi 2", "Classement de la 2e étape · 18 octobre 2026.", "etape2")}
+      ${tile("/classement/3", "Étape 3", "Tournoi 3", "Classement de la 3e étape.", "etape3")}
+      ${tile("/live", "En direct", "Tournoi en cours", "Scores et matchs du moment, filles et garçons.", "live", "tile-live")}
+      ${tile("/calendrier", "Saison", "Calendrier", "Les dates officielles du championnat.", "calendrier")}
+      ${tile("/reglement", "Charte", "Règlement & charte", "Règles de jeu, arbitrage et bonnes pratiques.", "reglement")}
+    </div>
+    <p class="org-link muted small"><a href="/orga">Espace organisateur</a></p>
+  </main>`;
+}
+function classementKey() {
+  const a = ui.classement || "general";
+  if (a === "1" || a === "etape1") return "etape1";
+  if (a === "2" || a === "etape2") return "etape2";
+  if (a === "3" || a === "etape3") return "etape3";
+  return "general";
+}
+function renderClassement() {
+  const key = classementKey();
+  const titles = { general: "Classement général", etape1: "Tournoi 1", etape2: "Tournoi 2", etape3: "Tournoi 3" };
+  if (!sectionOn(key) && !site.asOrganiser) return playerChrome(titles[key], "classement") + hiddenSection(titles[key]);
+  const div = ui.div === "F" ? "F" : "M";
+  const all = ((site.content && site.content.classements) || []);
+  const etape = key === "general" ? null : Number(key.replace("etape", ""));
+  const list = all.filter((c) => (key === "general" ? c.kind === "general" : c.kind === "etape" && c.etape === etape));
+  const sub = "Championnat de Martinique de Beach-Volley · saison 2026-2027";
+  const tabs = [["general", "Général", "/classement"], ["etape1", "Tournoi 1", "/classement/1"], ["etape2", "Tournoi 2", "/classement/2"], ["etape3", "Tournoi 3", "/classement/3"]];
+  const sw = `<div class="div-switch" role="tablist" aria-label="Tableau féminin ou masculin">
+      <button type="button" data-act="cdiv" data-v="F" class="${div === "F" ? "on" : ""}">Féminin</button>
+      <button type="button" data-act="cdiv" data-v="M" class="${div === "M" ? "on" : ""}">Masculin</button>
+    </div>`;
+  const nav = `<div class="class-tabs">${tabs.map(([k, lab, href]) => `<a href="${href}" class="${key === k ? "on" : ""} ${sectionOn(k) ? "" : "is-off"}">${lab}</a>`).join("")}</div>`;
+  const doc = list.find((c) => c.div === div);
+  let body;
+  if (!doc) {
+    const other = list.length ? `Le document disponible ici concerne le tableau ${list[0].div === "F" ? "féminin" : "masculin"}.` : "";
+    body = `<div class="card"><p>Le classement officiel « ${esc(titles[key])} » (${div === "F" ? "féminin" : "masculin"}) n'est pas encore intégré. Aucun résultat n'a été inventé.</p>${other ? `<p class="muted small">${other}</p>` : ""}</div>`;
+  } else {
+    const rows = (doc.rows || []).map((r, i) => {
+      const pod = r.rank === "1er" ? "pod1" : r.rank === "2e" ? "pod2" : r.rank === "3e" ? "pod3" : "";
+      return `<tr class="${pod}"><td>${esc(r.rank)}</td><td>${esc(r.p1)}</td><td>${esc(r.p2)}</td><td class="n">${esc(r.points)}</td></tr>`;
+    }).join("");
+    body = `<div class="card">
+      <h2>${esc(doc.title)}</h2>
+      <p class="muted">${esc(doc.subtitle)}${doc.dateLabel ? " · " + esc(doc.dateLabel) : ""}${doc.place ? " · " + esc(doc.place) : ""}</p>
+      <div class="tscroll"><table class="big class-table">
+        <thead><tr>${(doc.columns || ["RANG","JOUEUR 1","JOUEUR 2","POINTS"]).map((h,i)=>`<th${i===3?" class=n":""}>${esc(h)}</th>`).join("")}</tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+      ${doc.note ? `<p class="muted small mt">${esc(doc.note)}</p>` : ""}
+      ${doc.footer ? `<p class="muted small">${esc(doc.footer)}</p>` : ""}
+      ${doc.file ? `<p class="mt"><a class="b sec" href="/api/public/doc/${esc(doc.id)}" target="_blank" rel="noopener">Voir le document d'origine (PDF)</a></p>` : ""}
+    </div>`;
+  }
+  return `${playerChrome(titles[key], "classement", sub)}
+  <main class="wrap">${nav}${sw}${body}</main>`;
+}
+function renderCalendrier() {
+  if (!sectionOn("calendrier") && !site.asOrganiser) return playerChrome("Calendrier", "calendrier") + hiddenSection("Calendrier");
+  const ev = (site.content && site.content.calendar) || [];
+  const body = ev.length
+    ? `<div class="card"><ul class="cal-list">${ev.map((e) => `<li><b>${esc(e.dateLabel || e.date)}</b> — ${esc(e.title)}${e.place ? `<br><span class="muted small">${esc(e.place)}</span>` : ""}${e.note ? `<br><span class="muted small">${esc(e.note)}</span>` : ""}</li>`).join("")}</ul></div>`
+    : `<div class="card"><p>Le calendrier officiel n'a pas encore été intégré à partir d'un document fourni. Aucune date n'a été inventée.</p></div>`;
+  return `${playerChrome("Calendrier", "calendrier", "Championnat de Martinique de Beach-Volley · saison 2026-2027")}
+  <main class="wrap">${body}</main>`;
+}
+function renderPublicReglement() {
+  if (!sectionOn("reglement") && !site.asOrganiser) return playerChrome("Règlement & charte", "reglement") + hiddenSection("Règlement & charte");
+  return `${playerChrome("Règlement & charte", "reglement", "Championnat de Martinique de Beach-Volley · saison 2026-2027")}
+  <main class="wrap">${tabReglement()}</main>`;
+}
+
+function renderAccessCard() {
+  const on = site.open;
+  const secs = Object.keys(SECTION_LABELS).map((k) => {
+    const checked = site.sections[k] !== false;
+    return `<label class="sec-tog"><input type="checkbox" data-act="access-sec" data-v="${k}" ${checked ? "checked" : ""} ${on ? "" : "disabled"}> ${SECTION_LABELS[k]}</label>`;
+  }).join("");
+  return `<div class="card access-card">
+    <h2>Accès au site public</h2>
+    <p class="muted small">Quand tu désactives l'accès (par exemple le temps d'une mise à jour), tout l'espace joueurs — classements, règlement, calendrier et direct — est remplacé par la page « Site en maintenance, revenez bientôt ». Avec le code, tu gardes l'accès et tu peux prévisualiser.</p>
+    <div class="access-toggle">
+      <button type="button" class="b ${on ? "" : "sec"}" data-act="access-open" ${on ? "disabled" : ""}>Activé</button>
+      <button type="button" class="b ${on ? "sec danger" : "danger"}" data-act="access-close" ${on ? "" : "disabled"}>Désactivé · maintenance</button>
+    </div>
+    <p class="muted small mt">${on ? "Le site est ouvert aux joueuses, joueurs et au public." : "Le public voit uniquement la page de maintenance."}</p>
+    <h3>Rubriques visibles (quand le site est ouvert)</h3>
+    <div class="sec-togs">${secs}</div>
+    <p class="muted small">Décoche une rubrique pour la masquer sans fermer tout le site.</p>
+  </div>`;
+}
 function renderHome() {
   const list = store.index().sort((a, b) => (b.updated || 0) - (a.updated || 0));
   const db = annuaire.load();
   const nPlay = Object.keys(db.players || {}).length;
   return `
-  <header class="top"><div class="top-row wrap"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMVB · Tournois de beach-volley</h1></div></header>
+  <header class="top"><div class="top-row wrap"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMVB · Espace organisateur</h1></div></header>
   <main class="wrap">
+    <p class="muted small" style="margin-top:0"><a href="/">← Espace joueurs et joueuses</a></p>
+    ${renderAccessCard()}
     <div class="home-grid">
       <div class="card"><h2>Mes tournois</h2>
         ${list.length ? `<div class="tlist">${list.map((t) => `<a href="#/t/${esc(t.id)}/inscriptions"><span><b>${esc(t.name || "Sans nom")}</b> ${tourneyBadges(t)}<br><span class="muted">${esc(fmtDate(t.date))} · ${tourneyTeamsLabel(t)}</span></span><span class="chev">›</span></a>`).join("")}</div>`
@@ -616,9 +830,10 @@ function renderHome() {
   </main>`;
 }
 function renderLiveList() {
+  if (!sectionOn("live") && !site.asOrganiser) return playerChrome("En direct", "live") + hiddenSection("Direct");
   const list = ui.liveList || [];
   return `
-  <header class="top"><div class="top-row wrap"><img src="/lmvb-logo.svg" alt="" class="logo"><h1>LMVB · En direct</h1></div></header>
+  ${playerChrome("En direct", "live", "Beach-volley · Martinique")}
   <main class="wrap">
     <div class="card">
       <p class="live-kicker">Beach-volley · Martinique</p>
@@ -641,7 +856,7 @@ function renderJoueurs() {
     <form data-form="addplayer" data-cat="${cat}" class="row mt"><input name="prenom" placeholder="Prénom"><input name="nom" placeholder="Nom" required><button class="b sm">Ajouter</button></form>
   </div>`;
   return `
-  <header class="top"><div class="wrap"><div class="top-row"><a class="back" href="#/" title="Accueil">‹</a><h1>Annuaire LMVB</h1></div></div></header>
+  <header class="top"><div class="wrap"><div class="top-row"><a class="back" href="/orga" title="Espace organisateur">‹</a><h1>Annuaire LMVB</h1></div></div></header>
   <main class="wrap">
     <p class="banner">Liste officielle du 22 novembre 2026 (joueuses et joueurs uniquement). Elle n'est chargée que si l'annuaire de cet appareil est vide : tes modifications ne sont jamais écrasées automatiquement. Les paires se composent dans chaque tournoi, elles ne sont pas enregistrées ici.</p>
     <div class="card"><label class="f" for="annuaire-q">Rechercher un nom ou un prénom</label>
@@ -770,7 +985,7 @@ function renderTournament() {
   const tabs = readOnly ? TABS.filter(([k]) => !["equipes", "inscriptions", "modalites"].includes(k)) : TABS;
   if (!tabs.find(([k]) => k === ui.tab)) ui.tab = tabs[0][0];
   const m = doc.meta;
-  const back = ui.page === "live" ? `<a class="back" href="/live" title="Tournois en direct">‹</a>` : (readOnly ? `<img src="/lmvb-logo.svg" alt="" class="logo">` : `<a class="back" href="#/" title="Mes tournois">‹</a>`);
+  const back = ui.page === "live" ? `<a class="back" href="/live" title="Tournois en direct">‹</a>` : (readOnly ? `<img src="/lmvb-logo.svg" alt="" class="logo">` : `<a class="back" href="/orga" title="Espace organisateur">‹</a>`);
   return `
   <header class="top"><div class="wrap">
     <div class="top-row">
@@ -1267,9 +1482,10 @@ function rulesFromForm(data, prefix) {
 
 function tabReglement() {
   const fivb = "2 sets gagnants de 21 points (écart de 2 ; en cas d'égalité 20-20, le set continue : 22-20, 23-21, etc.). Set décisif à 15 points, écart de 2.";
-  const nowPool = formatRules(cur(), "pool");
-  const nowBr = formatRules(cur(), "bracket");
-  const nowFi = formatRules(cur(), "finals");
+  const hasDoc = !!doc;
+  const nowPool = hasDoc ? formatRules(cur(), "pool") : "";
+  const nowBr = hasDoc ? formatRules(cur(), "bracket") : "";
+  const nowFi = hasDoc ? formatRules(cur(), "finals") : "";
   const offOfficial = (txt, official) => txt === official ? "" : `<p><span class="local-rule">Règle locale LMBV</span> Le format de cette étape, réglé dans les Modalités, diffère du format officiel FIVB indiqué ci-dessus.</p>`;
   return `<article class="reglement">
     <div class="card lede">
@@ -1284,7 +1500,7 @@ function tabReglement() {
       </nav>
     </div>
 
-    <div class="card reg-now" id="reg-format-actuel">
+    ${hasDoc ? `<div class="card reg-now" id="reg-format-actuel">
       <h2>Format de cette étape</h2>
       <p class="muted small">Valeurs actuellement enregistrées dans les modalités du tournoi, pour le tableau ${esc(C.divLabel(ui.div))}. Elles s'appliquent aux scores, aux poules, au tableau et au direct.</p>
       <dl>
@@ -1293,7 +1509,10 @@ function tabReglement() {
         <dt>Finales</dt><dd>${esc(nowFi)}</dd>
       </dl>
       ${offOfficial(nowPool + nowBr + nowFi, fivb + fivb + fivb) || (nowPool.includes("2 sets gagnants de 21") && nowBr.includes("2 sets gagnants de 21") && nowFi.includes("2 sets gagnants de 21") ? `<p class="muted small">Ce format correspond au format officiel FIVB (deux sets gagnants de 21, set décisif à 15, écart de 2 points).</p>` : `<p><span class="local-rule">Règle locale LMBV</span> Le format officiel FIVB est : ${esc(fivb)} Si les valeurs ci-dessus sont différentes, c'est le format de cette étape qui prime, tel que réglé par l'organisation.</p>`)}
-    </div>
+    </div>` : `<div class="card reg-now" id="reg-format-actuel">
+      <h2>Format des matchs</h2>
+      <p>Le format officiel FIVB est : ${esc(fivb)} À chaque étape, l'organisation peut l'ajuster dans les Modalités (par exemple un set de 15 ou de 21 selon le timing). Sur le direct d'un tournoi en cours, le format réellement utilisé est indiqué.</p>
+    </div>`}
 
     <div class="card reg-card" id="reg-interieur">
       <h2>Règlement intérieur</h2>
@@ -1682,7 +1901,11 @@ const actions = {
   "pm-add": (_, el) => { const pid = el.dataset.id, a = document.getElementById("nm-a-" + pid).value, b = document.getElementById("nm-b-" + pid).value; if (!a || !b || a === b) return toast("Choisis deux équipes différentes"); commit((d) => { d.matches[C.uid("m")] = { poolId: pid, a, b, s: [], order: nextOrder(Object.fromEntries(Object.entries(d.matches).filter(([, m]) => m.poolId === pid))) }; }); },
   "pm-live": (_, el) => commit((d) => { const m = d.matches[el.dataset.id]; if (m) m.live = !m.live; }),
   "bm-live": (v) => commit((d) => { d.bracket.info = d.bracket.info || {}; const info = d.bracket.info[+v] || {}; info.live = !info.live; d.bracket.info[+v] = info; }),
-  "code-forget": () => { setCode(""); ui.cloud = null; ui.codeOk = false; toast("Code oublié sur cet appareil"); render(); },
+  "code-forget": () => { setCode(""); ui.cloud = null; ui.codeOk = false; toast("Code oublié sur cet appareil"); fetchSite().then(route); },
+  "access-open": () => saveAccess({ open: true }),
+  "access-close": () => saveAccess({ open: false }),
+  "cdiv": (v) => { ui.div = v === "F" ? "F" : "M"; render(); },
+
   copylive: async () => { const v = document.getElementById("livelink-in")?.value || (doc ? liveUrl(doc.id) : ""); try { await navigator.clipboard.writeText(v); toast("Lien copié"); } catch { document.getElementById("livelink-in")?.select(); toast("Sélectionné : copie-le"); } },
   zoom: (v) => { ui.zoom = Math.min(2.2, Math.max(0.5, ui.zoom * (v > 0 ? 1.2 : 1 / 1.2))); render(); },
   seedpools: () => doArmed("seedpools"),
@@ -1722,7 +1945,7 @@ function doArmed(key) {
   if (k === "wipeall") {
     store.clearAll();
     doc = null; ui.page = "home"; ui.armed = null;
-    if (location.hash && location.hash !== "#/") location.hash = "#/";
+    if (location.pathname === "/orga" || location.hash.startsWith("#/t") || location.hash.startsWith("#/joueurs")) location.href = "/orga";
     else { annuaire.load(); render(); }
     toast("Tournois effacés. L'annuaire officiel a été rechargé.");
     return;
@@ -1779,9 +2002,17 @@ function doArmed(key) {
   render();
 }
 
+document.addEventListener("change", (e) => {
+  const el = e.target.closest("[data-act=access-sec]");
+  if (!el) return;
+  const k = el.dataset.v;
+  if (!k) return;
+  saveAccess({ sections: { [k]: !!el.checked } });
+});
 document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-act]");
   if (!el || el.disabled) return;
+  if (el.dataset.act === "access-sec") return;
   const fn = actions[el.dataset.act];
   if (fn) { e.preventDefault(); fn(el.dataset.v, el); }
 });
@@ -1797,7 +2028,7 @@ document.addEventListener("submit", (e) => {
     const code = (data.code || "").trim();
     if (!code) return toast("Entre le code organisateur");
     api("", { method: "POST", code }).then(({ ok, status }) => {
-      if (ok) { setCode(code); ui.cloud = "ok"; ui.codeOk = true; toast("Code enregistré sur cet appareil"); render(); if (doc) schedulePush(); }
+      if (ok) { setCode(code); ui.cloud = "ok"; ui.codeOk = true; toast("Code enregistré sur cet appareil"); fetchSite().then(() => { if (publicLocked()) route(); else route(); }); if (doc) schedulePush(); }
       else { ui.cloud = status === 401 ? "auth" : "err"; toast(status === 401 ? "Code refusé" : "Vérification impossible"); render(); }
     }).catch(() => { toast("Hors ligne : le code sera vérifié dès que le réseau revient"); setCode(code); ui.cloud = "offline"; render(); });
     return;
