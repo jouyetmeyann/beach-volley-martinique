@@ -1,0 +1,7 @@
+/live /index.html 200
+/live/* /index.html 200
+/classement /index.html 200
+/classement/* /index.html 200
+/calendrier /index.html 200
+/reglement /index.html 200
+/orga /index.html 200
