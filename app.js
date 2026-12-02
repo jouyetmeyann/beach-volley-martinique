@@ -695,10 +695,10 @@ function renderPlayerHome() {
     <div class="tile-grid">
       ${tile("/classement", "Classement", "Classement général", "Championnat, tableaux féminin et masculin.", "general", "tile-lg")}
       ${tile("/classement/1", "Étape 1", "Tournoi 1", "Classement de la 1re étape.", "etape1")}
-      ${tile("/classement/2", "Étape 2", "Tournoi 2", "Classement de la 2e étape · 18 octobre 2026.", "etape2")}
-      ${tile("/classement/3", "Étape 3", "Tournoi 3", "Classement de la 3e étape.", "etape3")}
+      ${tile("/classement/2", "Étape 2", "Tournoi 2", "Classement de la 2e étape · 18 octobre 2026, féminin et masculin.", "etape2")}
+      ${tile("/classement/3", "Étape 3", "Tournoi 3", "Classement de la 3e étape · 22 novembre 2026 (masculin intégré).", "etape3")}
       ${tile("/live", "En direct", "Tournoi en cours", "Scores et matchs du moment, filles et garçons.", "live", "tile-live")}
-      ${tile("/calendrier", "Saison", "Calendrier", "Les dates officielles du championnat.", "calendrier")}
+      ${tile("/calendrier", "Saison", "Calendrier", "Dates portées sur les classements officiels.", "calendrier")}
       ${tile("/reglement", "Charte", "Règlement & charte", "Règles de jeu, arbitrage et bonnes pratiques.", "reglement")}
     </div>
     <p class="org-link muted small"><a href="/orga">Espace organisateur</a></p>
@@ -726,36 +726,51 @@ function renderClassement() {
       <button type="button" data-act="cdiv" data-v="M" class="${div === "M" ? "on" : ""}">Masculin</button>
     </div>`;
   const nav = `<div class="class-tabs">${tabs.map(([k, lab, href]) => `<a href="${href}" class="${key === k ? "on" : ""} ${sectionOn(k) ? "" : "is-off"}">${lab}</a>`).join("")}</div>`;
-  const doc = list.find((c) => c.div === div);
+  const forDiv = list.filter((c) => c.div === div);
+  let edition = ui.edition || "apres-3";
+  if (key === "general" && forDiv.length) {
+    if (!forDiv.some((c) => (c.edition || "apres-3") === edition)) {
+      edition = (forDiv.find((c) => c.edition === "apres-3") || forDiv[0]).edition || "apres-3";
+    }
+  }
+  const editions = [...new Map(forDiv.filter((c) => c.edition).map((c) => [c.edition, c.editionLabel || c.edition])).entries()];
+  const edNav = editions.length > 1 ? `<div class="class-tabs edition-tabs">${editions.map(([ed, lab]) => `<button type="button" data-act="cedition" data-v="${esc(ed)}" class="${edition === ed ? "on" : ""}">${esc(lab)}</button>`).join("")}</div>` : "";
+  const doc = key === "general" ? forDiv.find((c) => (c.edition || "apres-3") === edition) : forDiv[0];
   let body;
   if (!doc) {
     const other = list.length ? `Le document disponible ici concerne le tableau ${list[0].div === "F" ? "féminin" : "masculin"}.` : "";
     body = `<div class="card"><p>Le classement officiel « ${esc(titles[key])} » (${div === "F" ? "féminin" : "masculin"}) n'est pas encore intégré. Aucun résultat n'a été inventé.</p>${other ? `<p class="muted small">${other}</p>` : ""}</div>`;
   } else {
-    const rows = (doc.rows || []).map((r, i) => {
-      const pod = r.rank === "1er" ? "pod1" : r.rank === "2e" ? "pod2" : r.rank === "3e" ? "pod3" : "";
-      return `<tr class="${pod}"><td>${esc(r.rank)}</td><td>${esc(r.p1)}</td><td>${esc(r.p2)}</td><td class="n">${esc(r.points)}</td></tr>`;
+    const cols = doc.columns || ["RANG", "JOUEUR 1", "JOUEUR 2", "POINTS"];
+    const rows = (doc.rows || []).map((r) => {
+      const pod = /^(1er|1re)$/.test(r.rank) ? "pod1" : r.rank === "2e" ? "pod2" : r.rank === "3e" ? "pod3" : "";
+      const values = r.cells || (r.points != null ? [r.points] : []);
+      const tds = [`<td>${esc(r.rank)}</td>`, `<td>${esc(r.p1)}</td>`, `<td>${esc(r.p2)}</td>`, ...values.map((v) => `<td class="n">${esc(v)}</td>`)].join("");
+      return `<tr class="${pod}">${tds}</tr>`;
     }).join("");
+    const notes = [...(doc.notes || []), ...(doc.note ? [doc.note] : [])];
     body = `<div class="card">
       <h2>${esc(doc.title)}</h2>
       <p class="muted">${esc(doc.subtitle)}${doc.dateLabel ? " · " + esc(doc.dateLabel) : ""}${doc.place ? " · " + esc(doc.place) : ""}</p>
+      ${doc.intro ? `<p class="muted small">${esc(doc.intro)}</p>` : ""}
       <div class="tscroll"><table class="big class-table">
-        <thead><tr>${(doc.columns || ["RANG","JOUEUR 1","JOUEUR 2","POINTS"]).map((h,i)=>`<th${i===3?" class=n":""}>${esc(h)}</th>`).join("")}</tr></thead>
+        <thead><tr>${cols.map((h, i) => `<th${i >= 3 ? " class=n" : ""}>${esc(h)}</th>`).join("")}</tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
-      ${doc.note ? `<p class="muted small mt">${esc(doc.note)}</p>` : ""}
+      ${notes.map((n) => `<p class="muted small mt">${esc(n)}</p>`).join("")}
       ${doc.footer ? `<p class="muted small">${esc(doc.footer)}</p>` : ""}
       ${doc.file ? `<p class="mt"><a class="b sec" href="/api/public/doc/${esc(doc.id)}" target="_blank" rel="noopener">Voir le document d'origine (PDF)</a></p>` : ""}
     </div>`;
   }
   return `${playerChrome(titles[key], "classement", sub)}
-  <main class="wrap">${nav}${sw}${body}</main>`;
+  <main class="wrap">${nav}${sw}${edNav}${body}</main>`;
 }
 function renderCalendrier() {
   if (!sectionOn("calendrier") && !site.asOrganiser) return playerChrome("Calendrier", "calendrier") + hiddenSection("Calendrier");
   const ev = (site.content && site.content.calendar) || [];
+  const calNote = (site.content && site.content.calendarNote) || "";
   const body = ev.length
-    ? `<div class="card"><ul class="cal-list">${ev.map((e) => `<li><b>${esc(e.dateLabel || e.date)}</b> — ${esc(e.title)}${e.place ? `<br><span class="muted small">${esc(e.place)}</span>` : ""}${e.note ? `<br><span class="muted small">${esc(e.note)}</span>` : ""}</li>`).join("")}</ul></div>`
+    ? `<div class="card">${calNote ? `<p class="muted small">${esc(calNote)}</p>` : ""}<ul class="cal-list">${ev.map((e) => `<li><b>${esc(e.dateLabel || e.date)}</b> — ${esc(e.title)}${e.place ? `<br><span class="muted small">${esc(e.place)}</span>` : ""}${e.note ? `<br><span class="muted small">${esc(e.note)}</span>` : ""}</li>`).join("")}</ul></div>`
     : `<div class="card"><p>Le calendrier officiel n'a pas encore été intégré à partir d'un document fourni. Aucune date n'a été inventée.</p></div>`;
   return `${playerChrome("Calendrier", "calendrier", "Championnat de Martinique de Beach-Volley · saison 2026-2027")}
   <main class="wrap">${body}</main>`;
@@ -1905,6 +1920,7 @@ const actions = {
   "access-open": () => saveAccess({ open: true }),
   "access-close": () => saveAccess({ open: false }),
   "cdiv": (v) => { ui.div = v === "F" ? "F" : "M"; render(); },
+  "cedition": (v) => { ui.edition = v; render(); },
 
   copylive: async () => { const v = document.getElementById("livelink-in")?.value || (doc ? liveUrl(doc.id) : ""); try { await navigator.clipboard.writeText(v); toast("Lien copié"); } catch { document.getElementById("livelink-in")?.select(); toast("Sélectionné : copie-le"); } },
   zoom: (v) => { ui.zoom = Math.min(2.2, Math.max(0.5, ui.zoom * (v > 0 ? 1.2 : 1 / 1.2))); render(); },

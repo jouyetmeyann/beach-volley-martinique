@@ -323,3 +323,7 @@ button.linkish{border:0;background:none;color:var(--lagoon);font-weight:700;text
 .div-switch a{display:inline-flex;align-items:center;justify-content:center;padding:.45rem .9rem;border-radius:999px;text-decoration:none;color:inherit;font-weight:700}
 .div-switch button,.div-switch a{border:0;background:#e4edf4;cursor:pointer;min-height:42px}
 .div-switch .on{background:var(--sea);color:#fff}
+.edition-tabs{margin:.2rem 0 .8rem}
+.edition-tabs button{flex:1;border:0;background:#e4edf4;color:var(--sea);font-weight:700;border-radius:12px;padding:.55rem .5rem;min-height:44px;cursor:pointer}
+.edition-tabs button.on{background:var(--lagoon);color:#fff}
+.class-table th.n,.class-table td.n{white-space:nowrap}
