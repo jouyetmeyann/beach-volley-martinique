@@ -8,6 +8,7 @@ export const SEED_PLAYERS = [
   p("f-kaltenbacher-julie", "Kaltenbacher", "Julie", "F"),
   p("f-nold-camille", "Nold", "Camille", "F"),
   p("f-valurta-antonella", "Valurta", "Antonella", "F"),
+  p("f-brunel-jennifer", "Brunel", "Jennifer", "F"),
   p("f-choux-cristelle-katia", "Choux", "Cristelle-Katia", "F"),
   p("f-frydman-sarah", "Frydman", "Sarah", "F"),
   p("f-gossel-yvette", "Gossel", "Yvette", "F"),

@@ -86,7 +86,15 @@ const annuaire = {
   clean(db) {
     if (!db || !db.players) return db;
     let changed = false;
-    if (db.players["f-valurta-partenaire"]) { delete db.players["f-valurta-partenaire"]; changed = true; }
+    const ph = db.players["f-valurta-partenaire"];
+    if (!db.players["f-brunel-jennifer"]) {
+      const named = ph && ((ph.nom || "") + (ph.prenom || "")).trim();
+      db.players["f-brunel-jennifer"] = named
+        ? { ...ph, id: "f-brunel-jennifer", category: "F", flag: "" }
+        : { id: "f-brunel-jennifer", nom: "Brunel", prenom: "Jennifer", category: "F", flag: "" };
+      changed = true;
+    }
+    if (ph) { delete db.players["f-valurta-partenaire"]; changed = true; }
     for (const p of Object.values(db.players)) {
       if (p && p.flag) { p.flag = ""; changed = true; }
     }
@@ -378,18 +386,40 @@ async function pushDoc() {
   updateSaveBadge();
 }
 function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+function docStamp(d) {
+  if (!d) return "";
+  const parts = [Number(d.meta && d.meta.updated) || 0];
+  const slices = d.divisions ? [d.divisions.F, d.divisions.M] : [d];
+  for (const s of slices) {
+    if (!s) continue;
+    for (const [id, m] of Object.entries(s.matches || {})) {
+      parts.push("p", id, m.live ? 1 : 0, JSON.stringify(m.s || []), m.forfeit || "", m.doneAt || 0);
+    }
+    for (const [id, r] of Object.entries((s.bracket && s.bracket.results) || {})) {
+      parts.push("b", id, JSON.stringify(r && r.s || []), (r && r.forfeit) || "", (r && r.doneAt) || 0);
+    }
+  }
+  return parts.join("\t");
+}
+let lastStamp = "";
 function startPoll(id) {
   stopPoll();
-  pollTimer = setInterval(async () => {
+  lastStamp = docStamp(doc);
+  const tick = async () => {
     if (!readOnly) return;
     try {
-      const { ok, data } = await api("/" + encodeURIComponent(id));
-      if (ok && data.doc && data.doc.meta && data.doc.meta.updated !== doc?.meta?.updated) {
+      const { ok, data } = await api("/" + encodeURIComponent(id) + "?t=" + Date.now());
+      if (!ok || !data.doc) return;
+      const stamp = docStamp(data.doc);
+      if (stamp !== lastStamp) {
+        lastStamp = stamp;
         doc = normalizeDoc(data.doc);
         render();
       }
     } catch {}
-  }, 4000);
+  };
+  tick();
+  pollTimer = setInterval(tick, 2000);
 }
 function liveUrl(id) { return `${location.origin}/live/${encodeURIComponent(id)}`; }
 function parseRoute() {
@@ -859,7 +889,7 @@ function collectBoard(view, key) {
       items.push({
         state, a: C.teamName(view, m.a), b: C.teamName(view, m.b),
         wa: sc && sc.winner === "A", wb: sc && sc.winner === "B",
-        score: fmtScoreSets(m), label: tag + " · Poule " + p.name, court: p.court, time: m.time, order: m.order ?? 0, key: key + "-p-" + m.id, div: key,
+        score: fmtScoreSets(m), label: tag + " · Poule " + p.name, court: p.court, time: m.time, order: m.order ?? 0, key: key + "-p-" + m.id, div: key, doneAt: m.doneAt || 0,
       });
     });
   }
@@ -874,7 +904,7 @@ function collectBoard(view, key) {
       wa: r.status === "done" && r.winner === r.a, wb: r.status === "done" && r.winner === r.b,
       score: r.status === "done" ? (r.forfeit ? "forfait" : C.fmtSets(r.s).replace(/-/g, "–").replace(/, /g, "  ") || "–") : "–",
       label: tag + " · M" + mid + (br.spec.STAGE[mid] ? " · " + br.spec.STAGE[mid] : ""), time: info.time, court: info.court,
-      order: 1000 + mid, key: key + "-b-" + mid, div: key,
+      order: 1000 + mid, key: key + "-b-" + mid, div: key, doneAt: (info && info.doneAt) || (r && r.doneAt) || 0,
     });
   }
   return items;
@@ -883,10 +913,12 @@ function liveBoard() {
   const items = ["F", "M"].flatMap((k) => collectBoard(cur(doc, k), k));
   const live = items.filter((x) => x.state === "live");
   const next = items.filter((x) => x.state === "next").slice(0, 8);
-  if (!live.length && !next.length) return "";
+  const done = items.filter((x) => x.state === "done").sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 6);
+  if (!live.length && !next.length && !done.length) return "";
   return `<section class="live-board">
     ${live.length ? `<h2>En ce moment</h2><div class="mc-list">${live.map(boardCard).join("")}</div>` : ""}
     ${next.length ? `<h2>À suivre</h2><div class="mc-list">${next.map(boardCard).join("")}</div>` : ""}
+    ${done.length ? `<h2>Derniers résultats</h2><div class="mc-list">${done.map(boardCard).join("")}</div>` : ""}
   </section>`;
 }
 function tabPools() {
@@ -1664,7 +1696,7 @@ const actions = {
     const forfeit = document.getElementById("bs-ff").value || null;
     const time = document.getElementById("bs-time").value.trim(), court = document.getElementById("bs-court").value.trim();
     if (!forfeit && !C.scoreOf(s, null, brRules)) { document.getElementById("bs-err").textContent = "Score incomplet selon le format (" + formatRules(cur(), (spec.demi.includes(+v) || +v === spec.finale || +v === spec.third) ? "finals" : "bracket") + ")."; return; }
-    commit((d) => { d.bracket.results = d.bracket.results || {}; d.bracket.info = d.bracket.info || {}; d.bracket.results[m] = { a: r.a, b: r.b, s, forfeit }; d.bracket.info[m] = { time, court, live: false }; });
+    commit((d) => { d.bracket.results = d.bracket.results || {}; d.bracket.info = d.bracket.info || {}; d.bracket.results[m] = { a: r.a, b: r.b, s, forfeit, doneAt: Date.now() }; d.bracket.info[m] = { time, court, live: false, doneAt: Date.now() }; });
     closeSheet(); toast(`M${m} enregistré`);
   },
   "bm-clear": (v) => { commit((d) => delete d.bracket.results[+v]); closeSheet(); },
@@ -1873,7 +1905,7 @@ document.addEventListener("change", (e) => {
   if (ch === "pool-name") return commit((d) => { if (el.value.trim()) d.pools[id].name = el.value.trim(); });
   if (ch === "pool-court") return commit((d) => { d.pools[id].court = el.value.trim(); });
   if (ch === "pt-add") return el.value && commit((d) => { const t = d.teams[el.value]; t.poolId = id; t.poolOrder = C.poolTeams(d, id).length; });
-  if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); if (C.scoreOf(d.matches[id].s, d.matches[id].forfeit, C.rulesOf(d, "pool"))) d.matches[id].live = false; }, { silent: !C.scoreOf(readSets("pm", id), null, C.rulesOf(cur(), "pool")) });
+  if (ch === "pm-set") return commit((d) => { d.matches[id].s = readSets("pm", id); if (C.scoreOf(d.matches[id].s, d.matches[id].forfeit, C.rulesOf(d, "pool"))) { d.matches[id].live = false; d.matches[id].doneAt = Date.now(); } }, { silent: !C.scoreOf(readSets("pm", id), null, C.rulesOf(cur(), "pool")) });
   if (ch === "pm-time") return commit((d) => { d.matches[id].time = el.value.trim(); }, { silent: true });
   if (ch === "pm-ff") return commit((d) => { d.matches[id].forfeit = el.value || null; });
   if (ch === "seed") return commit((d) => { const size = C.sizeOf(d); d.bracket.seeds = Array.from({ length: size }, (_, i) => (d.bracket.seeds || [])[i] || null); d.bracket.seeds[+el.dataset.i] = el.value || null; });
